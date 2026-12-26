@@ -18,24 +18,6 @@
       "upstream_status": "fixed-in-5.36"
     },
     {
-      "name": "SvPV_const",
-      "kind": "skip_codegen",
-      "reason": "Return-position pointer cast gap: the body yields *mut c_void / *mut u8 where the declared return is *mut c_char (char* string macros with ternary/void* branches on this perl's SvPV macro shape). Candidate for a future codegen fix (cast insertion at return position); verified still failing after the 2026-08-22 re-evaluation (apidoc data 1.7).",
-      "upstream_status": "n/a (macrogen limitation)"
-    },
-    {
-      "name": "SvPV_nolen_const",
-      "kind": "skip_codegen",
-      "reason": "Return-position pointer cast gap: the body yields *mut c_void / *mut u8 where the declared return is *mut c_char (char* string macros with ternary/void* branches on this perl's SvPV macro shape). Candidate for a future codegen fix (cast insertion at return position); verified still failing after the 2026-08-22 re-evaluation (apidoc data 1.7).",
-      "upstream_status": "n/a (macrogen limitation)"
-    },
-    {
-      "name": "SvPV_nomg_const",
-      "kind": "skip_codegen",
-      "reason": "Return-position pointer cast gap: the body yields *mut c_void / *mut u8 where the declared return is *mut c_char (char* string macros with ternary/void* branches on this perl's SvPV macro shape). Candidate for a future codegen fix (cast insertion at return position); verified still failing after the 2026-08-22 re-evaluation (apidoc data 1.7).",
-      "upstream_status": "n/a (macrogen limitation)"
-    },
-    {
       "name": "SvPVbyte_or_null",
       "kind": "skip_codegen",
       "reason": "Return-position pointer cast gap: the body yields *mut c_void / *mut u8 where the declared return is *mut c_char (char* string macros with ternary/void* branches on this perl's SvPV macro shape). Candidate for a future codegen fix (cast insertion at return position); verified still failing after the 2026-08-22 re-evaluation (apidoc data 1.7).",
@@ -72,24 +54,6 @@
       "upstream_status": "n/a (macrogen limitation)"
     },
     {
-      "name": "Perl_is_strict_utf8_string_loclen",
-      "kind": "skip_codegen",
-      "reason": "Residual bool/int coercion gap in complex expressions (pointer truthiness in bool position, bool used as integer operand) on this perl's macro shape; the ternary-bool codegen fix resolved the simple cases, these remain. Candidate for a future codegen fix; verified still failing after the 2026-08-22 re-evaluation (apidoc data 1.7).",
-      "upstream_status": "n/a (macrogen limitation)"
-    },
-    {
-      "name": "Perl_is_utf8_non_invariant_string",
-      "kind": "skip_codegen",
-      "reason": "Residual bool/int coercion gap in complex expressions (pointer truthiness in bool position, bool used as integer operand) on this perl's macro shape; the ternary-bool codegen fix resolved the simple cases, these remain. Candidate for a future codegen fix; verified still failing after the 2026-08-22 re-evaluation (apidoc data 1.7).",
-      "upstream_status": "n/a (macrogen limitation)"
-    },
-    {
-      "name": "Perl_is_utf8_string_loclen",
-      "kind": "skip_codegen",
-      "reason": "Residual bool/int coercion gap in complex expressions (pointer truthiness in bool position, bool used as integer operand) on this perl's macro shape; the ternary-bool codegen fix resolved the simple cases, these remain. Candidate for a future codegen fix; verified still failing after the 2026-08-22 re-evaluation (apidoc data 1.7).",
-      "upstream_status": "n/a (macrogen limitation)"
-    },
-    {
       "name": "Perl_utf8n_to_uvchr_msgs",
       "kind": "skip_codegen",
       "reason": "Residual bool/int coercion gap in complex expressions (pointer truthiness in bool position, bool used as integer operand) on this perl's macro shape; the ternary-bool codegen fix resolved the simple cases, these remain. Candidate for a future codegen fix; verified still failing after the 2026-08-22 re-evaluation (apidoc data 1.7).",
@@ -120,12 +84,6 @@
       "source_loc": "perl-5.34/5.36 cop.h (=for apidoc Am|STRLEN|CopLINE|const COP * c)",
       "reason": "The =for apidoc annotation (added in the 5.34 cycle) mis-declares the return type as STRLEN, but the macro reads (c)->cop_line whose type is line_t (U32). The scraped header entry wins over body inference, so the generated fn was `-> STRLEN` with a U32 body (E0308). Fixing the dict entry also fixes CopLINE_inc/CopLINE_dec, whose return types are inferred from CopLINE (they have no apidoc annotation of their own). Replaces the former skip_codegen entries for CopLINE/CopLINE_dec/CopLINE_inc. <=5.32 has no annotation (pure inference, correct); 5.38 corrected the annotation to line_t upstream.",
       "upstream_status": "fixed-in-5.38 (cop.h annotation corrected to line_t)"
-    },
-    {
-      "name": "Perl_SvREFCNT_inc",
-      "kind": "skip_codegen",
-      "reason": "Type mismatch specific to this perl's macro shape (see 2026-08-22 build-error.log); kept after the re-evaluation that removed the entries fixed by apidoc data 1.3-1.7.",
-      "upstream_status": "n/a (macrogen limitation)"
     },
     {
       "name": "S_MgBYTEPOS",

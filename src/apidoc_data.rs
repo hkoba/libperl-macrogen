@@ -74,7 +74,16 @@ use tar::Archive;
 ///      v5.20 に Padname*REFCNT{,_dec} の remove 4 件 (5.20 に API 不在で
 ///      common override が MISS ノイズになるだけ — issue #17 と同型)。
 ///      v5.20〜v5.32 の sv_collxfrm skip の reason を正確な原因に更新。
-pub const APIDOC_DATA_VERSION: &str = "1.16";
+/// 1.17: 版別 skip_codegen の棚卸し (issue #25、scripts/skip-audit.tcl)。
+///      候補 skip を全解除して下流ビルドを実走し、外しても threaded /
+///      non-threaded の両 leg で通るものを削除: CopSTASHPV / PmopSTASHPV
+///      (v5.26〜v5.30) + v5.20 2 / v5.22 2 / v5.24 4 / v5.28 23 / v5.30 23 /
+///      v5.32 3 / v5.34 7 / v5.36 3 件。0.1.7 時代の auto-generated 採取分と、
+///      0.1.13 の codegen-lint ラウンドで解消した cast 残渣クラスが中心。
+///      v5.26 は skip 解除で isUTF8_CHAR_flags /
+///      S_is_utf8_fixed_width_buf_loclen_flags の失敗が露出するため
+///      CopSTASHPV / PmopSTASHPV 以外は据え置き (不要と出た 22 件は未削除)
+pub const APIDOC_DATA_VERSION: &str = "1.17";
 
 /// 埋め込まれた apidoc.tar.gz データ
 const EMBEDDED_APIDOC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/apidoc.tar.gz"));

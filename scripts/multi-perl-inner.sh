@@ -88,11 +88,18 @@ case $subcmd in
         use_archive=${MP_USE_ARCHIVE:-auto}
         apt_opts=()
         if [ "$use_archive" = yes ] || { [ "$use_archive" = auto ] && \
-             { [ "$codename" = stretch ] || [ "$codename" = buster ]; }; }; then
+             { [ "$codename" = stretch ] || [ "$codename" = buster ] || \
+               [ "$codename" = bullseye ]; }; }; then
             echo "== multi-perl-inner: rewriting apt sources to archive.debian.org ($codename) =="
+            # security suite 名は bullseye から <codename>-security に変わった
+            # (stretch/buster は <codename>/updates)
+            case "$codename" in
+                stretch|buster) sec_suite="$codename/updates" ;;
+                *)              sec_suite="$codename-security" ;;
+            esac
             cat > /etc/apt/sources.list <<EOF
 deb http://archive.debian.org/debian/ $codename main
-deb http://archive.debian.org/debian-security/ $codename/updates main
+deb http://archive.debian.org/debian-security/ $sec_suite main
 EOF
             apt_opts=(-o Acquire::Check-Valid-Until=false)
         fi

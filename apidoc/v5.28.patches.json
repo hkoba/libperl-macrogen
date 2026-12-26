@@ -3,47 +3,7 @@
   "comment": "Auto-generated skip_codegen patches for perl 5.28. Functions whose generated body fails to type-check on this perl version (often due to macro expansion differences vs newer perl). Re-run tools/build-error-to-vpatches.pl after each perl-headers update or libperl-macrogen change.",
   "patches": [
     {
-      "name": "CopSTASHPV",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "CvHASGV",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "DO_UTF8",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "Gv_AMG",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "IN_LC_COMPILETIME",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "OpHAS_SIBLING",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "PAD_COMPNAME_GEN",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
       "name": "Perl_atof",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "PmopSTASHPV",
       "kind": "skip_codegen",
       "reason": "type-check fails on perl 5.28 (auto-generated)"
     },
@@ -53,52 +13,7 @@
       "reason": "type-check fails on perl 5.28 (auto-generated)"
     },
     {
-      "name": "S_SvREFCNT_inc",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "S_SvREFCNT_inc_void",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "S_cx_popformat",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "S_cx_popsub_common",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "S_is_utf8_valid_partial_char_flags",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
       "name": "SvCANCOW",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "SvGETMAGIC",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "SvPV_nolen_const",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "SvRXOK",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "UTF8SKIP",
       "kind": "skip_codegen",
       "reason": "type-check fails on perl 5.28 (auto-generated)"
     },
@@ -113,42 +28,7 @@
       "reason": "type-check fails on perl 5.28 (auto-generated)"
     },
     {
-      "name": "gv_autoload_pvn",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
       "name": "gv_init",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "hv_exists",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "hv_exists_ent",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "ibcmp",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "ibcmp_locale",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "ibcmp_utf8",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
-    },
-    {
-      "name": "sbox32_seed_state96",
       "kind": "skip_codegen",
       "reason": "type-check fails on perl 5.28 (auto-generated)"
     },
@@ -157,11 +37,6 @@
       "kind": "skip_codegen",
       "reason": "Upstream sv.h bug on this version: `#define sv_collxfrm(sv, nxp) sv_cmp_flags(sv, nxp, SV_GMAGIC)` calls sv_cmp_flags instead of sv_collxfrm_flags, passing STRLEN* where SV* is expected (E0308). Latent in C because core code never calls the short name. Same entry as v5.26; fixed upstream by 5.34.",
       "upstream_status": "fixed-in-5.34"
-    },
-    {
-      "name": "zaphod32_seed_state",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.28 (auto-generated)"
     },
     {
       "name": "RCPV_LEN",
