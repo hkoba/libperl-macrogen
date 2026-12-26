@@ -467,7 +467,15 @@ fn pretty_expr(expr: &syn::Expr) -> String {
         }
     };
     let formatted = prettyplease::unparse(&file);
-    extract_fn_body(&formatted)
+    let body = extract_fn_body(&formatted);
+    // prettyplease は末尾位置の代入式 (`x = y` / `x += 1`) を文として扱い
+    // `x += 1;` と `;` 付きで出力する。ここは式の整形器なので `;` は落とす
+    // (式の整形結果が `;` で終わることは他に無い)。残すと呼び出し側が
+    // 文として `;` を足したときに `x += 1;;` (redundant_semicolons) になる
+    match body.strip_suffix(';') {
+        Some(stripped) => stripped.to_string(),
+        None => body,
+    }
 }
 
 /// prettyplease 出力から関数本体の式を抽出
@@ -1004,6 +1012,15 @@ mod tests {
     fn test_normalize_not() {
         // (!cond) → !cond
         assert_eq!(normalize_parens("(!cond)"), "!cond");
+    }
+
+    #[test]
+    fn test_normalize_assign_has_no_trailing_semicolon() {
+        // prettyplease は末尾位置の代入を `x += 1;` と文形式で出すが、
+        // 式の正規化結果に `;` が残ってはいけない (呼び出し側が `;` を足すと
+        // `;;` = redundant_semicolons になる)
+        assert_eq!(normalize_parens("(*sv).sv_refcnt += 1"), "(*sv).sv_refcnt += 1");
+        assert_eq!(normalize_parens("s = s.wrapping_add(1)"), "s = s.wrapping_add(1)");
     }
 
     #[test]
