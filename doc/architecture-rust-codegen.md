@@ -559,6 +559,16 @@ pub unsafe fn SvPVX(sv: *mut SV) -> *mut c_char {
 // pub unsafe fn SOME_MACRO(x: *mut SV) -> c_int { ... }
 ```
 
+### 仮引数が out-parameter のとき (GH #27)
+
+```rust
+// [LVALUE_PARAM] MgPV_const [THX] - macro writes to or takes the address of parameter(s): lp
+// Reason: the parameter is an lvalue of the caller (out-parameter); a by-value Rust fn would lose the write-back
+```
+
+判定は Phase 2 (`MacroInferInfo::lvalue_params`)。Phase 3 は読むだけで、
+本体は出力しない。呼び出しが AST に残った caller は `CASCADE_UNAVAILABLE` になる。
+
 ### 未解決シンボル時
 
 ```rust

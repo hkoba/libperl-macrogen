@@ -127,6 +127,8 @@ diff <(grep -v '^#' libperl-sys/skip-codegen.txt | sort) \
 - `/// NAME - macro function` — マクロ由来
 - `/// NAME - inline function` — inline 関数由来
 - `// [CODEGEN_SUPPRESSED] NAME` — skip-list 対象
+- `// [LVALUE_PARAM] NAME` — マクロが仮引数に書き込む / アドレスを取る
+  (out-parameter。by-value の Rust fn にできないため生成しない。GH #27)
 - `// [CODEGEN_ERROR] NAME` — 生成失敗
 - `// [CALLS_UNAVAILABLE] NAME` — 依存関数が bindings に無い
 - `// [UNRESOLVED_NAMES] NAME` — 未解決シンボル

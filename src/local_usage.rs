@@ -63,6 +63,18 @@ impl LocalUsageAnalysis {
         self.names.get(&name).is_some_and(|u| u.addr_taken_before_assign)
     }
 
+    /// マクロ仮引数のうち、本体が書き込むかアドレスを取るもの (宣言順)。
+    ///
+    /// C マクロの仮引数はテキスト置換なので、これらは呼び出し側の左辺値を
+    /// 指す out-parameter。by-value 引数の Rust fn では表現できない (GH #27)。
+    /// inline 関数の仮引数は C でも値渡しなので対象外 (呼び出し側で判断)。
+    pub fn lvalue_params(&self, params: &[MacroParam]) -> Vec<InternedStr> {
+        params.iter()
+            .map(|p| p.name)
+            .filter(|n| self.needs_mut(*n))
+            .collect()
+    }
+
     /// `needs_mut` な名前の集合 (旧 `collect_mut_params` の戻り値互換)
     pub fn mut_names(&self) -> HashSet<InternedStr> {
         self.names
@@ -447,6 +459,24 @@ mod tests {
         // AddrOf は mut 扱い (既存 collect_mut_params 互換)
         assert!(analysis.needs_mut(out));
         assert!(analysis.needs_mut(ok));
+    }
+
+    /// GH #27: 書き込み / AddrOf される仮引数だけが lvalue_params に入る
+    /// (`MgPV_const(mg, lp)` の `lp = (mg)->mg_len`、`SAVECLEARSV(sv)` の `&sv`)
+    #[test]
+    fn test_lvalue_params() {
+        let mut interner = StringInterner::new();
+        let mg = interner.intern("mg");
+        let lp = interner.intern("lp");
+        let sv = interner.intern("sv");
+        let params = macro_params(&[mg, lp, sv]);
+        // lp = mg; foo(&sv);
+        let stmts = vec![
+            expr_stmt(assign(lp, ident(mg))),
+            expr_stmt(addr_of(sv)),
+        ];
+        let analysis = analyze_stmts(stmts, &params);
+        assert_eq!(analysis.lvalue_params(&params), vec![lp, sv]);
     }
 
     /// 条件付きの代入は「無条件の初期化」と見なさない
