@@ -3,11 +3,6 @@
   "comment": "Auto-generated skip_codegen patches for perl 5.26. Functions whose generated body fails to type-check on this perl version (often due to macro expansion differences vs newer perl). Re-run tools/build-error-to-vpatches.pl after each perl-headers update or libperl-macrogen change.",
   "patches": [
     {
-      "name": "CopSTASHPV",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.26 (auto-generated)"
-    },
-    {
       "name": "CvHASGV",
       "kind": "skip_codegen",
       "reason": "type-check fails on perl 5.26 (auto-generated)"
@@ -53,11 +48,6 @@
       "kind": "skip_codegen",
       "reason": "Old-style utf8 validity-check inline (5.26 utf8.h, before the 5.28 UTF-8 machinery rework) expands to bool/int-mixed condition chains that the codegen's bool coercion does not fully cover (E0308). Same residual class as the v5.32/v5.34 residual entries; candidate for a future codegen fix. Verified failing in the 2026-08-29 re-evaluation (build-error.log in tmp/multi-perl/out/). Note: S_is_utf8_fixed_width_buf_loclen_flags / isUTF8_CHAR_flags DO compile on 5.26 and were un-skipped in the same round.",
       "upstream_status": "n/a (macrogen limitation)"
-    },
-    {
-      "name": "PmopSTASHPV",
-      "kind": "skip_codegen",
-      "reason": "type-check fails on perl 5.26 (auto-generated)"
     },
     {
       "name": "RX_ENGINE",

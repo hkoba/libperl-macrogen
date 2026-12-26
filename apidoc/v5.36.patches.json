@@ -11,9 +11,6 @@
       "upstream_status": "fixed-in-5.38 (cop.h annotation corrected to line_t)"
     },
     { "name": "Perl_atof", "kind": "skip_codegen", "reason": "type-check fails on perl 5.36 (auto-generated)" },
-    { "name": "SvPV_const", "kind": "skip_codegen", "reason": "type-check fails on perl 5.36 (auto-generated)" },
-    { "name": "SvPV_nolen_const", "kind": "skip_codegen", "reason": "type-check fails on perl 5.36 (auto-generated)" },
-    { "name": "SvPV_nomg_const", "kind": "skip_codegen", "reason": "type-check fails on perl 5.36 (auto-generated)" },
     { "name": "SvPVbyte_or_null", "kind": "skip_codegen", "reason": "type-check fails on perl 5.36 (auto-generated)" },
     { "name": "SvPVbyte_or_null_nomg", "kind": "skip_codegen", "reason": "type-check fails on perl 5.36 (auto-generated)" },
     { "name": "SvPVutf8_or_null", "kind": "skip_codegen", "reason": "type-check fails on perl 5.36 (auto-generated)" },
