@@ -16,6 +16,7 @@ perl 5.44 は apidoc data 1.9 (`apidoc/v5.44.json`) で対応済み (issue #6)�
 | `scripts/multi-perl-inner.sh` | コンテナ内 glue (rustup / target / apt / dispatch) |
 | `scripts/multi-perl-smoke.pl` | 検査 harness。コンテナ / CI / ホストで同一に動く (core モジュールのみ、perl 5.20 対応) |
 | `scripts/multi-perl-expect/` | 版×モード別の期待値 (JSON) |
+| `scripts/skip-audit.tcl` | 版別 `skip_codegen` の棚卸し (下記「版別 skip の棚卸し」) |
 | `samples/require-partial-eval.txt` | partial eval 必須 API (`--require-codegen-list` 用) |
 | `.github/workflows/{ci,full-matrix,downstream}.yml` | CI (下記) |
 
@@ -141,6 +142,39 @@ rm -rf tmp/multi-perl/target-downstream/<leg>/debug/build/libperl-sys-*
 ただし **CLAUDE.md の skip_codegen 運用ポリシー**に従い、出力された skip 候補は
 原因分類 (cascade 伝播漏れ / codegen バグ / apidoc 宣言欠落 / 真の不在) を経てから
 使うこと。
+
+## 版別 skip の棚卸し (skip-audit.tcl)
+
+`apidoc/v5.X.patches.json` の `skip_codegen` は、登録後に macrogen 側の改善で
+不要になっても誰も気付けない (GH #25: `CopSTASHPV` / `PmopSTASHPV` が
+5.26〜5.30 で stale のまま残っていた)。`scripts/skip-audit.tcl` は候補 skip を
+一時的に全解除して下流ビルドを実走し、要否を仕分ける:
+
+```console
+$ scripts/skip-audit.tcl -n --all                 # 候補と leg の確認だけ
+$ scripts/skip-audit.tcl 5.30                     # 5.30 の両モードを監査 (レポートのみ)
+$ scripts/skip-audit.tcl --only-auto 5.26 5.28    # "(auto-generated)" な skip だけ
+$ scripts/skip-audit.tcl --apply 5.30             # 不要と確定した skip を削除
+$ scripts/skip-audit.tcl --restore                # 中断時: patches をバックアップから復元
+```
+
+- leg ごとに「候補を全部外してビルド → 失敗した関数だけ一時 skip で戻して
+  再ビルド」をビルドが通るまで繰り返す (rustc は名前解決エラーがあると
+  型検査まで進まないため、エラーは複数ラウンドに分かれる)。キャッシュ掃除
+  (上記「apidoc/ 編集の反復時」) は毎ラウンド自動で行う
+- 結果は **STALE** (外しても全 leg で通る = 削除可) / **STILL NEEDED**
+  (外すとその関数がエラー、最初の error ヘッダ付き) / **EXPOSED** (候補外の
+  関数が skip 解除で失敗) に分類され、`tmp/skip-audit/report-<ver>.txt` に残る。
+  ラウンド毎のログは `tmp/skip-audit/<leg>/`
+- patches ファイルは threaded / non-threaded 共有なので、裸の `VERSION` は
+  両モードを監査する。`--apply` は両モード完走かつ EXPOSED 0 件の版だけ
+  書き換える。EXPOSED は **自動では skip に足さない** — CLAUDE.md の
+  skip_codegen 運用ポリシーどおり原因分類が先
+- 実行中は `apidoc/v5.X.patches.json` を書き換える (終了時に必ず書き戻す)。
+  同時に同じ版の multi-perl を回さないこと
+- `--apply` 後は `APIDOC_DATA_VERSION` を bump する
+- exit 0 = stale 無し / 1 = stale あり or 未完走。定期ジョブに載せれば
+  「不要になった skip」を検出できる
 
 ## CI との対応
 
