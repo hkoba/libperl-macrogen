@@ -331,6 +331,15 @@ pub struct MacroInferInfo {
     /// 単一の戻り値を持つ Rust 関数に落とせないため codegen 対象外にする
     /// (STR_WITH_LEN 等。doc/plan/skip-pair-return-type-macros.md Step 1)。
     pub pair_return: bool,
+    /// 本体が書き込む (代入・複合代入・増減) かアドレスを取る仮引数 (GH #27)。
+    ///
+    /// C マクロの仮引数はテキスト置換なので、これらは呼び出し側の左辺値
+    /// そのものを指す out-parameter (`MgPV_const(mg, lp)` の `lp`、
+    /// `SAVECLEARSV(sv)` の `&sv`)。Rust fn の by-value 引数に落とすと
+    /// 書き戻しが消える (あるいは局所コピーのアドレスが外へ漏れる) ため、
+    /// 非空のマクロは fn を生成しない。`pair_return` と同じく used_by 伝播には
+    /// 乗せず、AST 呼び出しが残った caller だけを called_functions 検査で降格する。
+    pub lvalue_params: Vec<InternedStr>,
 
     // ── Phase 2 確定型（resolve_param_and_return_types で設定）──
 
@@ -382,6 +391,7 @@ impl MacroInferInfo {
             calls_unavailable: false,
             apidoc_suppressed: false,
             pair_return: false,
+            lvalue_params: Vec::new(),
             resolved_param_types: Vec::new(),
             resolved_return_type: None,
             const_pointer_positions: HashSet::new(),
@@ -410,6 +420,15 @@ impl MacroInferInfo {
     /// called_functions 検査が担う。
     pub fn is_unavailable_for_codegen(&self) -> bool {
         self.calls_unavailable || self.apidoc_suppressed
+    }
+
+    /// by-value 引数の Rust fn として表現できないマクロか
+    ///
+    /// `pair_return` (カンマ式で複数値) または `lvalue_params` 非空
+    /// (仮引数が out-parameter)。どちらも fn 自体を生成せず、呼び出しが
+    /// AST に残った caller を called_functions 検査で降格する。
+    pub fn is_not_expressible_as_fn(&self) -> bool {
+        self.pair_return || !self.lvalue_params.is_empty()
     }
 
     /// パラメータ名から対応する ExprId を検索
@@ -1361,8 +1380,13 @@ impl MacroInferContext {
             );
             // 名前使用解析 (mut 必要性 / 未使用 / 代入前 AddrOf)。
             // Phase 3 はこの結果を読むだけにする (GH #16/#22/#23)
-            info.local_usage = Some(crate::local_usage::analyze_macro(
-                &info.parse_result, &info.params));
+            let usage = crate::local_usage::analyze_macro(
+                &info.parse_result, &info.params);
+            // 仮引数への書き込み / AddrOf = out-parameter (GH #27)
+            if info.is_function {
+                info.lvalue_params = usage.lvalue_params(&info.params);
+            }
+            info.local_usage = Some(usage);
             if has_pasting {
                 pasting_initial.insert(def.name);
             }
@@ -1598,7 +1622,7 @@ impl MacroInferContext {
 
                 // pair 戻り値マクロ (STR_WITH_LEN 等) は fn を生成しないため、
                 // AST 上の呼び出しとして残っている caller は利用不可
-                if self.macros.get(&called_fn).is_some_and(|i| i.pair_return) {
+                if self.macros.get(&called_fn).is_some_and(|i| i.is_not_expressible_as_fn()) {
                     has_unavailable = true;
                     break;
                 }
@@ -1739,7 +1763,7 @@ impl MacroInferContext {
 
                 // pair 戻り値マクロの呼び出しが AST に残っている場合は利用不可
                 // (check_function_availability と同じ理由)
-                if self.macros.get(&called_fn).is_some_and(|i| i.pair_return) {
+                if self.macros.get(&called_fn).is_some_and(|i| i.is_not_expressible_as_fn()) {
                     has_unavailable = true;
                     break;
                 }

@@ -647,6 +647,15 @@ Phase 3 は結果を読むだけで、旧 `collect_mut_params` 系 (Phase 3 内�
   条件付き文脈 (If/Switch/ループ本体/三項) 内の代入は「無条件の初期化」と
   見なさない保守判定
 
+マクロについては、`needs_mut` な **仮引数** を `MacroInferInfo::lvalue_params`
+に記録する (GH #27)。C マクロの仮引数はテキスト置換なので、書き込み・AddrOf の
+対象になる仮引数は呼び出し側の左辺値 (out-parameter) であり、by-value 引数の
+Rust fn では書き戻しが消える。非空のマクロは Phase 3 で `[LVALUE_PARAM]` として
+生成を抑止し、AST 呼び出しが残った caller は `check_function_availability` /
+`check_inline_fn_availability` の called_functions 検査で降格する
+(`pair_return` と同じ経路。`is_not_expressible_as_fn()`)。inline 関数の仮引数は
+C でも値渡しなので対象外。
+
 ## 関連ファイル
 
 | ファイル | 役割 |

@@ -6319,6 +6319,10 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
             if info.apidoc_suppressed {
                 continue;
             }
+            // 仮引数が out-parameter のマクロも fn を生成しない (GH #27)
+            if !info.lvalue_params.is_empty() {
+                continue;
+            }
 
             // カスケード検査: called_functions が生成不可なマクロを含むか
             // 被呼び出し先の判定は is_unavailable_for_codegen() を使う
@@ -6508,7 +6512,8 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                                 let is_unavailable_inline = result.inline_fn_dict.get(**c).is_some()
                                     && result.inline_fn_dict.is_unavailable_for_codegen(**c);
                                 let is_unavailable_macro = result.infer_ctx.macros.get(c)
-                                    .map(|info| info.is_unavailable_for_codegen())
+                                    .map(|info| info.is_unavailable_for_codegen()
+                                        || info.is_not_expressible_as_fn())
                                     .unwrap_or(false);
                                 is_unavailable_inline || is_unavailable_macro
                             })
@@ -6700,6 +6705,27 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                 continue;
             }
 
+            // ── 仮引数が out-parameter のマクロも codegen 対象外 (GH #27) ──
+            // Phase 2 (Step 1) で `info.lvalue_params` が設定されている
+            if !info.lvalue_params.is_empty() {
+                let name_str = self.interner.get(name);
+                let params: Vec<&str> = info.lvalue_params.iter()
+                    .map(|p| self.interner.get(*p))
+                    .collect();
+                let thx_info = if info.is_thx_dependent { " [THX]" } else { "" };
+                writeln!(self.writer,
+                    "// [LVALUE_PARAM] {}{} - macro writes to or takes the address of parameter(s): {}",
+                    name_str, thx_info, params.join(", "))?;
+                writeln!(self.writer,
+                    "// Reason: the parameter is an lvalue of the caller (out-parameter); \
+                     a by-value Rust fn would lose the write-back")?;
+                writeln!(self.writer)?;
+                self.report.record_skip(name_str, format!(
+                    "LVALUE_PARAM: macro writes to or takes the address of parameter(s): {}",
+                    params.join(", ")));
+                continue;
+            }
+
             // ── カスケード検査 ──
             // called_functions のうち、生成対象だが生成に失敗した関数があれば
             // カスケード失敗。マクロ→マクロ依存と マクロ→inline 関数依存の両方を検査。
@@ -6824,7 +6850,8 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                         let cascade_deps: Vec<String> = info.called_functions.iter()
                             .filter(|fn_id| {
                                 if let Some(m) = result.infer_ctx.macros.get(*fn_id) {
-                                    return m.is_unavailable_for_codegen();
+                                    return m.is_unavailable_for_codegen()
+                                        || m.is_not_expressible_as_fn();
                                 }
                                 if result.inline_fn_dict.get(**fn_id).is_some() {
                                     return result.inline_fn_dict
