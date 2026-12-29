@@ -549,16 +549,20 @@ codegen 時にのみ判明する失敗（型不完全、未解決名）がある
 
 #### マクロの生成可能性事前計算
 
-`precompute_macro_generability()` で、inline 関数生成**前**にマクロの
-codegen 結果を trial 実行で予測し、`generatable_macros` 集合を構築する:
+`precompute_macro_generability()` で、inline 関数生成**前**にマクロを
+生成し、`generatable_macros` 集合を構築する:
 
 ```
 precompute_macro_generability()
     └─ for each macro:
         ├─ cascade check + get_macro_status
-        ├─ trial codegen (RustCodegen::generate_macro)
+        ├─ Success → RustCodegen::generate_macro()（コードは保存し、generate_macros() が出力に使う）
         └─ is_complete() && !has_unresolved_names() → generatable_macros に追加
 ```
+
+ここでの生成は出力に使うものと同じ設定で行う（マクロを 2 度生成しない）。
+詳細は [architecture-rust-codegen.md](architecture-rust-codegen.md) の
+「precompute_macro_generability()」。
 
 #### Inline 関数の生成フロー
 

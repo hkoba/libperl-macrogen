@@ -135,6 +135,7 @@ pub struct CodegenDriver<'a, W: Write> {
     used_libc_fns: HashSet<String>,         // 使用された libc 関数名
     successfully_generated_inlines: HashSet<InternedStr>, // 正常生成 inline 関数
     generatable_macros: HashSet<InternedStr>, // 生成可能マクロ（inline→macro カスケード検出用）
+    precomputed_macro_code: HashMap<InternedStr, GeneratedCode>, // precompute が生成したマクロのコード
     paren_normalizer: ParenNormalizer,      // 括弧正規化の結果を覚える表（全関数の生成で共有）
 }
 ```
@@ -146,7 +147,7 @@ pub struct CodegenDriver<'a, W: Write> {
 | `generate()` | 全体の生成エントリポイント |
 | `generate_use_statements()` | 動的 use libc 生成 |
 | `generate_enum_imports()` | enum インポートを出力 |
-| `precompute_macro_generability()` | マクロの生成可能性を trial codegen で事前計算 |
+| `precompute_macro_generability()` | マクロを生成し、生成できたものを記録（コードは `generate_macros()` が使う） |
 | `generate_inline_fns()` | inline 関数セクション（依存順、カスケード検出） |
 | `generate_macros()` | マクロセクション（クロスドメインカスケード検出） |
 | `get_macro_status()` | マクロの生成ステータスを判定 |
@@ -156,10 +157,10 @@ pub struct CodegenDriver<'a, W: Write> {
 ```
 generate()
     │
-    ├─ precompute_macro_generability()  // マクロの生成可能性を trial codegen で事前計算
+    ├─ precompute_macro_generability()  // マクロを生成し、生成できたものを記録
     │   └─ for each macro:
     │       ├─ cascade check + get_macro_status()
-    │       ├─ trial codegen (RustCodegen::generate_macro)
+    │       ├─ Success → RustCodegen::generate_macro() → precomputed_macro_code に保存
     │       └─ is_complete() && !has_unresolved_names() → generatable_macros に追加
     │
     ├─ generate_inline_fns()
@@ -186,7 +187,7 @@ generate()
     ├─ generate_macros() — クロスドメインカスケード検出
     │   └─ for each macro:
     │       ├─ get_macro_status() で分類
-    │       ├─ Success → RustCodegen::generate_macro()
+    │       ├─ Success → precomputed_macro_code から取り出す（無ければその場で生成）
     │       │   └─ 未解決シンボルあり → UNRESOLVED_NAMES としてコメントアウト
     │       │   └─ codegen エラーあり → CODEGEN_ERROR としてコメントアウト
     │       │   └─ 依存先 inline が失敗 → CASCADE_UNAVAILABLE
@@ -222,8 +223,8 @@ A も CASCADE_UNAVAILABLE として出力する。
 **Inline→Macro カスケード**: Pass 2 の不動点ループで検出。
 inline 関数が呼び出すマクロが `generatable_macros` に含まれない場合、
 その inline 関数も CASCADE_UNAVAILABLE として出力する。
-`generatable_macros` は `precompute_macro_generability()` で trial codegen
-により事前計算される。
+`generatable_macros` は `precompute_macro_generability()` がマクロを実際に
+生成して作る。
 
 **Macro→Inline クロスドメインカスケード**: `generate_macros()` 内で検出。
 マクロが `called_functions` で inline 関数を参照している場合、
@@ -232,23 +233,42 @@ inline 関数が呼び出すマクロが `generatable_macros` に含まれない
 
 #### precompute_macro_generability()
 
-inline 関数はマクロより**先**に生成されるため、マクロの codegen 結果を
-直接参照できない。この問題を解決するため、inline 関数生成**前**に
-マクロの codegen を trial 実行する:
+inline 関数はマクロより**先**に出力するが、inline→macro のカスケード検出には
+「呼び出し先のマクロが生成できるか」が要る。そこで inline 関数の生成**前**に
+マクロを生成しておく:
 
 ```rust
 fn precompute_macro_generability(&mut self, result: &InferResult, known_symbols: &KnownSymbols) {
-    // generate_macros() と同じロジック:
     // 1. 対象マクロを収集・依存順ソート
-    // 2. カスケードチェック（依存先がgeneratable かどうか）
+    // 2. カスケードチェック（依存先が generatable かどうか）
     // 3. get_macro_status() でステータス判定
-    // 4. Success → trial codegen → is_complete() && !has_unresolved_names()
-    //    → generatable_macros に追加
+    // 4. Success → generate_macro_code() で生成
+    //    → is_complete() && !has_unresolved_names() なら generatable_macros に追加
+    //    → 生成したコードは precomputed_macro_code に保存
 }
 ```
 
 これにより `SvIMMORTAL_INTERP`（codegen incomplete）→ `SvIMMORTAL`（cascade failure）
 → inline 関数（cascade）のような連鎖が inline 生成前に検出可能になる。
+
+**マクロは 1 度しか生成しない**。`generate_macros()` は `Success` のマクロに
+ついて、ここで保存したコードを `precomputed_macro_code` から取り出して出力する。
+生成の設定は `macro_codegen()` / `generate_macro_code()` の 1 か所にあり、
+「生成できるか」の判定と実際の出力が同じ生成結果を見る。
+
+- 0.1.16 までは、ここで設定を減らした試し生成（`FieldsDict`・const 位置・
+  bool 戻り値の情報なし）をして結果を捨て、`generate_macros()` で本番の設定で
+  もう一度生成していた。2 つの設定で判定が食い違えば、予測と出力がずれる
+  余地があった（切り替え時に全 26 leg で数え、食い違いは 0 件）。
+- `generate_macros()` のカスケード検査は precompute より厳しい（inline の
+  生成結果も見る）ので、precompute で生成したのに出力されないマクロはあり得る。
+  逆（precompute を経ずに `Success` に来る）は起きないはずだが、
+  `generate_macros()` だけを呼ぶ使い方に備えて、保存が無ければその場で生成する。
+- `--dump-ast-for` / `--dump-types-for` は precompute の生成時に働く
+  （型ダンプは inline 関数の生成より前に stderr に出る）。
+- 判定は `codegen_errors` を見ていない（`generate_macros()` は見て
+  `[CODEGEN_ERROR]` にする）。既存の不整合で、
+  [doc/plan/macrogen-performance-plan.md](plan/macrogen-performance-plan.md) の §9。
 
 ### 4. RustCodegen - 単一関数生成
 
@@ -648,8 +668,8 @@ Member 式の型は、まず base 式の型から struct を特定して `Fields
    名前を、struct 名順の先勝ちで埋める。
 
 `RustCodegen` は既定で 1. を引き、`with_fields_dict()` を呼ぶと 2. を引く。
-`precompute_macro_generability()` の試行生成は 1.、本番の生成は 2. を使う
-(0.1.16 以前からの使い分け)。
+`CodegenDriver` が作る `RustCodegen` はすべて `with_fields_dict()` を呼ぶので、
+2. を引く。
 
 2. で足す分は推測であり、候補の型が割れている名前では外れ得る (例: 無名 struct の
 `lazysv.end` に、無関係な struct の整数型が当たる)。経緯と今後の課題は

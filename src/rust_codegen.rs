@@ -1488,10 +1488,11 @@ pub struct CodegenDriver<'a, W: Write> {
     used_libc_fns: HashSet<String>,
     /// 正常生成された inline 関数名（クロスドメインカスケード検出用）
     successfully_generated_inlines: HashSet<InternedStr>,
-    /// 生成可能と予測されるマクロの集合（inline→macro カスケード検出用）
+    /// 生成可能と判定されたマクロの集合（inline→macro カスケード検出用）
     generatable_macros: HashSet<InternedStr>,
-    /// const ポインタに変換可能なマクロパラメータ: マクロ名 → const パラメータの引数位置集合
-    const_pointer_params: HashMap<InternedStr, HashSet<usize>>,
+    /// `precompute_macro_generability()` が生成したマクロのコード。
+    /// `generate_macros()` が取り出して出力に使う（同じマクロを 2 度生成しない）
+    precomputed_macro_code: HashMap<InternedStr, GeneratedCode>,
     /// bool を返すと判定されたマクロの集合
     bool_return_macros: HashSet<InternedStr>,
     /// 括弧正規化の結果を覚える表（全関数の生成で共有する）
@@ -6118,7 +6119,7 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
             used_libc_fns: HashSet::new(),
             successfully_generated_inlines: HashSet::new(),
             generatable_macros: HashSet::new(),
-            const_pointer_params: HashMap::new(),
+            precomputed_macro_code: HashMap::new(),
             bool_return_macros: HashSet::new(),
             paren_normalizer: ParenNormalizer::new(),
             // デフォルトは threaded（後方互換）。`generate()` で
@@ -6219,15 +6220,12 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
             self.writer.write_all(static_arrays.source.as_bytes())?;
         }
 
-        // マクロの生成可能性を事前計算（inline→macro カスケード検出用）
-        self.precompute_macro_generability(result, &known_symbols);
+        // Phase 2 の解析結果を収集（inline/macro 両方で使用）。
+        // precompute がマクロを本番の設定で生成するので、その前に済ませる
+        self.collect_bool_return_macros(result);
 
-        // Phase 2 の解析結果を収集（inline/macro 両方で使用）
-        for (&name, info) in &result.infer_ctx.macros {
-            if info.is_bool_return {
-                self.bool_return_macros.insert(name);
-            }
-        }
+        // マクロを生成し、生成できたものを記録する（inline→macro カスケード検出用）
+        self.precompute_macro_generability(result, &known_symbols);
 
         // inline 関数セクション
         if self.config.emit_inline_fns {
@@ -6294,11 +6292,58 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
         Ok(())
     }
 
-    /// マクロの生成可能性を事前計算
+    /// Phase 2 が bool を返すと判定したマクロの集合を取り込む
+    fn collect_bool_return_macros(&mut self, result: &InferResult) {
+        self.bool_return_macros = result.infer_ctx.macros.iter()
+            .filter(|(_, info)| info.is_bool_return)
+            .map(|(&name, _)| name)
+            .collect();
+    }
+
+    /// マクロ 1 個分の `RustCodegen` を、出力に使う設定で用意する
+    fn macro_codegen<'s>(
+        &'s self,
+        result: &'s InferResult,
+        known_symbols: &'s KnownSymbols,
+        info: &MacroInferInfo,
+    ) -> RustCodegen<'s> {
+        // const/mut と bool 戻り値は Phase 2 (resolve_param_and_return_types) で
+        // 確定済み。MacroInferInfo から読むだけ
+        RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, &self.bindings_info, known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict), &result.field_types)
+            .with_perl_threaded(self.perl_threaded)
+            .with_fields_dict(&result.fields_dict)
+            .with_paren_normalizer(&self.paren_normalizer)
+            .with_const_pointer_positions(info.const_pointer_positions.clone())
+            .with_bool_return(info.is_bool_return, &self.bool_return_macros)
+    }
+
+    /// 生成対象 (`GenerateStatus::Success`) のマクロ 1 個を生成する
     ///
-    /// inline 関数生成前に呼び出し、マクロ→マクロのカスケード検査をシミュレートして
-    /// 正常に生成可能なマクロの集合を構築する。
-    /// inline→macro のカスケード検出に使用する。
+    /// `precompute_macro_generability()` と `generate_macros()` はどちらも
+    /// ここを通る。設定が 1 か所にあるので、「生成できるか」の判定と実際の
+    /// 出力が同じ生成結果を見る。
+    fn generate_macro_code(
+        &self,
+        result: &InferResult,
+        known_symbols: &KnownSymbols,
+        info: &MacroInferInfo,
+    ) -> GeneratedCode {
+        self.macro_codegen(result, known_symbols, info)
+            .with_dump_ast_for(self.config.dump_ast_for.clone())
+            .with_dump_types_for(self.config.dump_types_for.clone())
+            .generate_macro(info)
+    }
+
+    /// マクロを生成し、正常に生成できたものの集合を作る
+    ///
+    /// inline 関数はマクロより先に出力するが、inline→macro のカスケード検出には
+    /// 「呼び出し先のマクロが生成できるか」が要る。そこで inline 関数の生成前に
+    /// ここでマクロを生成しておく（マクロ→マクロのカスケード検査も
+    /// `generate_macros()` と同じ規則でたどる）。
+    ///
+    /// 生成したコードは `precomputed_macro_code` に残し、`generate_macros()` が
+    /// そのまま出力に使う。0.1.16 までは、ここでは設定を減らした試し生成を
+    /// して結果を捨て、`generate_macros()` でもう一度生成していた。
     fn precompute_macro_generability(&mut self, result: &InferResult, known_symbols: &KnownSymbols) {
         // 対象マクロを収集
         let macros: Vec<_> = result.infer_ctx.macros.iter()
@@ -6342,21 +6387,15 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                 continue;
             }
 
-            // get_macro_status + trial codegen による判定
+            // get_macro_status + 実際の生成結果による判定
             let status = self.get_macro_status(info);
             if status == GenerateStatus::Success {
-                // 実際に codegen を試行して完全性を確認
-                let codegen = RustCodegen::new(
-                    self.interner, self.enum_dict, self.macro_ctx,
-                    &self.bindings_info, &known_symbols,
-                    result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict),
-                    &result.field_types,
-                ).with_perl_threaded(self.perl_threaded)
-                    .with_paren_normalizer(&self.paren_normalizer);
-                let generated = codegen.generate_macro(info);
+                let generated = self.generate_macro_code(result, known_symbols, info);
                 if generated.is_complete() && !generated.has_unresolved_names() {
                     self.generatable_macros.insert(name);
                 }
+                // generate_macros() に引き継ぐ
+                self.precomputed_macro_code.insert(name, generated);
             }
         }
     }
@@ -6654,20 +6693,9 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
         let sorted_names = self.topological_sort_macros(&macros);
 
         // ── Phase 2 の解析結果を参照 ──
-        // const/mut, bool 戻り値は Phase 2 (resolve_param_and_return_types) で確定済み
-        // MacroInferInfo.const_pointer_positions, is_bool_return を参照する
-        let mut callee_const_params: HashMap<InternedStr, HashSet<usize>> = HashMap::new();
-        let mut bool_return_macros: HashSet<InternedStr> = HashSet::new();
-        for (&name, info) in &result.infer_ctx.macros {
-            if !info.const_pointer_positions.is_empty() {
-                callee_const_params.insert(name, info.const_pointer_positions.clone());
-            }
-            if info.is_bool_return {
-                bool_return_macros.insert(name);
-            }
-        }
-        self.const_pointer_params = callee_const_params;
-        self.bool_return_macros = bool_return_macros;
+        // generate() 経由なら収集済みだが、このメソッドだけを呼ぶ使い方でも
+        // 同じ結果になるよう、ここでも取り込む（内容は同じ）
+        self.collect_bool_return_macros(result);
 
         // 正常生成されたマクロを追跡
         let mut successfully_generated: HashSet<InternedStr> = HashSet::new();
@@ -6766,19 +6794,14 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
             let status = self.get_macro_status(info);
             match status {
                 GenerateStatus::Success => {
-                    // 新しい RustCodegen を使ってマクロを生成
-                    let const_positions = self.const_pointer_params.get(&name)
-                        .cloned().unwrap_or_default();
-                    let is_bool = self.bool_return_macros.contains(&name);
-                    let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, &self.bindings_info, known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict), &result.field_types)
-                        .with_perl_threaded(self.perl_threaded)
-                        .with_dump_ast_for(self.config.dump_ast_for.clone())
-                        .with_dump_types_for(self.config.dump_types_for.clone())
-                        .with_fields_dict(&result.fields_dict)
-                        .with_paren_normalizer(&self.paren_normalizer)
-                        .with_const_pointer_positions(const_positions)
-                        .with_bool_return(is_bool, &self.bool_return_macros);
-                    let generated = codegen.generate_macro(info);
+                    // precompute_macro_generability() が生成済みなら、それを使う。
+                    // ここに来るマクロは precompute でも生成対象になっているはずだが
+                    // （カスケード検査は precompute の方が緩い）、このメソッドだけを
+                    // 呼ぶ使い方に備えて、無ければその場で生成する
+                    let generated = match self.precomputed_macro_code.remove(&name) {
+                        Some(generated) => generated,
+                        None => self.generate_macro_code(result, known_symbols, info),
+                    };
 
                     if generated.has_unresolved_names() {
                         // 未解決シンボルあり：コメントアウトして出力
@@ -6890,16 +6913,8 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                     let thx_info = if info.is_thx_dependent { " [THX]" } else { "" };
                     writeln!(self.writer, "// [GENERIC_UNSUPPORTED] {}{} - Rust cannot cast to generic type T", name_str, thx_info)?;
                     // コメントアウトしたコードを出力
-                    let const_positions = self.const_pointer_params.get(&name)
-                        .cloned().unwrap_or_default();
-                    let is_bool = self.bool_return_macros.contains(&name);
-                    let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, &self.bindings_info, known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict), &result.field_types)
-                        .with_perl_threaded(self.perl_threaded)
-                        .with_fields_dict(&result.fields_dict)
-                        .with_paren_normalizer(&self.paren_normalizer)
-                        .with_const_pointer_positions(const_positions)
-                        .with_bool_return(is_bool, &self.bool_return_macros);
-                    let generated = codegen.generate_macro(info);
+                    let generated = self.macro_codegen(result, known_symbols, info)
+                        .generate_macro(info);
                     for line in generated.code.lines() {
                         writeln!(self.writer, "// {}", line)?;
                     }

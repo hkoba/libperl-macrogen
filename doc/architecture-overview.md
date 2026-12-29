@@ -187,6 +187,7 @@ CodegenDriver
 ├─ bindings_info: BindingsInfo       KnownSymbols
 ├─ successfully_generated_inlines    └─ names: HashSet<String>
 ├─ generatable_macros
+├─ precomputed_macro_code
 └─ stats: CodegenStats               syn_codegen
                                      ├─ parenthesize()
                                      ├─ normalize_parens()
