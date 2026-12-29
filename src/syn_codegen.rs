@@ -3,6 +3,9 @@
 //! C AST (crate::ast::Expr) から syn::Expr を構築し、
 //! 優先順位に基づく括弧挿入パスを経て正確な Rust コードを生成する。
 
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+
 use proc_macro2::Span;
 use quote::ToTokens;
 
@@ -310,7 +313,46 @@ fn is_rust_keyword(name: &str) -> bool {
 ///
 /// 結果が多行になる場合やパース失敗時は、
 /// 単純な外側括弧除去（strip_outer_parens 相当）にフォールバックする。
+///
+/// 入力文字列だけで結果が決まる（純粋関数）。1 回のコード生成の中で同じ
+/// 入力が繰り返し来るので、生成器からは結果を覚える [`ParenNormalizer`]
+/// 経由で呼ぶ。
 pub fn normalize_parens(s: &str) -> String {
+    // 単なる識別子 (`sv`、`my_perl` など) は正規化しても変わらないので、
+    // パースせずに返す。呼び出しの半分はこの形。
+    if is_plain_identifier(s) {
+        return s.to_string();
+    }
+    normalize_parens_via_syn(s)
+}
+
+/// ASCII の識別子 1 個だけからなる文字列か（`sv`、`my_perl`、`true` など）。
+///
+/// この形の入力は [`normalize_parens_via_syn`] に通しても変わらない。
+/// - syn が式としてパースできるもの（通常の識別子、`self`、`true`、`_`、
+///   `return`、`break` など）は、同じ 1 トークンのまま印字される
+/// - パースできないキーワード（`if`、`fn` など）は、フォールバックで入力が
+///   そのまま返る
+///
+/// 両経路の一致はテスト
+/// `test_normalize_parens_identifier_shortcut_matches_syn_path` で確かめている。
+/// `r#type` のような raw 識別子は `#` を含むので、ここでは識別子扱いしない。
+fn is_plain_identifier(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' => {}
+        _ => return false,
+    }
+    for b in bytes {
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return false;
+        }
+    }
+    true
+}
+
+/// [`normalize_parens`] の本体。syn でパースして括弧を付け直す。
+fn normalize_parens_via_syn(s: &str) -> String {
     // syn ベースの正規化を試行
     // - prettyplease で整形された単行結果を優先
     // - 多行の場合は parenthesize 後の token-stream (単行) を使う
@@ -329,6 +371,51 @@ pub fn normalize_parens(s: &str) -> String {
         }
     }
     fallback_strip_outer_parens(s)
+}
+
+/// [`normalize_parens`] の結果を覚えておく表（1 回のコード生成の間だけ使う）。
+///
+/// 1 回の正規化は「文字列 → syn でパース → 括弧の付け直し → `quote!` で関数に
+/// 包む → `syn::parse2::<File>` → prettyplease → 本体の切り出し」と重い。一方で
+/// 同じ入力が繰り返し来る（ホストの perl 5.42 では 15,372 回の呼び出しのうち
+/// 77% が既出の入力）ので、結果を覚えて使い回す。入力文字列だけで結果が
+/// 決まるので、覚えた結果を返しても生成物は変わらない。
+///
+/// `CodegenDriver` が 1 つ持ち、関数ごとに作られる `RustCodegen` に参照で貸す
+/// （試行生成と本番の生成で共有する）。貸し先の `RustCodegen` を
+/// `Send + Sync` のままにするため、内部は `RefCell` ではなく `Mutex` にして
+/// いる。実際に複数スレッドから使ってはいない。
+#[derive(Debug, Default)]
+pub(crate) struct ParenNormalizer {
+    memo: Mutex<HashMap<String, String>>,
+}
+
+impl ParenNormalizer {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// [`normalize_parens`] と同じ結果を返す。初めての入力だけ実際に正規化する。
+    pub(crate) fn normalize(&self, s: &str) -> String {
+        // 識別子は表を引くまでもない（ハッシュ計算も省く）
+        if is_plain_identifier(s) {
+            return s.to_string();
+        }
+        let cached = self.memo().get(s).cloned();
+        if let Some(hit) = cached {
+            return hit;
+        }
+        // ロックを持ったまま正規化しない
+        let normalized = normalize_parens_via_syn(s);
+        self.memo().insert(s.to_string(), normalized.clone());
+        normalized
+    }
+
+    fn memo(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        // 中身は純粋関数の結果の表なので、他のスレッドが panic した後でも
+        // そのまま使える
+        self.memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// strip_outer_parens と同等のフォールバックロジック
@@ -1021,6 +1108,56 @@ mod tests {
         // `;;` = redundant_semicolons になる)
         assert_eq!(normalize_parens("(*sv).sv_refcnt += 1"), "(*sv).sv_refcnt += 1");
         assert_eq!(normalize_parens("s = s.wrapping_add(1)"), "s = s.wrapping_add(1)");
+    }
+
+    /// 識別子の近道 (`is_plain_identifier`) は、syn を通す経路と同じ結果を返す。
+    /// キーワードは syn の扱いが分かれる (式になるもの、パースできないもの) ので
+    /// 全部確かめる。
+    #[test]
+    fn test_normalize_parens_identifier_shortcut_matches_syn_path() {
+        let keywords = [
+            "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false",
+            "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
+            "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+            "true", "type", "unsafe", "use", "where", "while", "async", "await", "dyn",
+            "abstract", "become", "box", "do", "final", "macro", "override", "priv",
+            "typeof", "unsized", "virtual", "yield", "gen", "try", "union", "auto", "raw",
+            "safe", "macro_rules", "default",
+        ];
+        let identifiers = [
+            "sv", "my_perl", "_", "__", "_x", "x1", "PL_sv_undef", "SVt_PVAV", "T", "U8",
+            "c_int", "usize", "std", "ptr", "null_mut", "__T", "a_very_long_identifier_name_0123456789",
+        ];
+        for s in keywords.iter().chain(identifiers.iter()) {
+            assert!(is_plain_identifier(s), "{s:?} should be a plain identifier");
+            assert_eq!(&normalize_parens_via_syn(s), s, "syn path changes {s:?}");
+            assert_eq!(&normalize_parens(s), s);
+        }
+        // 識別子ではないもの (近道を通らない)
+        for s in ["", " x", "x ", "r#type", "1x", "42", "a.b", "a::b", "x!", "-x", "(x)", "é", "x\n"] {
+            assert!(!is_plain_identifier(s), "{s:?} should not be a plain identifier");
+            assert_eq!(normalize_parens(s), normalize_parens_via_syn(s));
+        }
+    }
+
+    /// `ParenNormalizer` は `normalize_parens` と同じ結果を返し、同じ入力を
+    /// 2 度正規化しない。
+    #[test]
+    fn test_paren_normalizer_returns_same_results_and_memoizes() {
+        let inputs = [
+            "(x as i32)", "(*ptr)", "(a + b) * c", "((*sv).sv_flags as u32)", "(-x)",
+            "(*sv).sv_refcnt += 1", "{ x += 1; x }", "(unbalanced", "sv", "true", "42", "",
+        ];
+        let normalizer = ParenNormalizer::new();
+        for round in 0..3 {
+            for s in inputs {
+                assert_eq!(normalizer.normalize(s), normalize_parens(s), "round {round}: {s:?}");
+            }
+        }
+        // 表に入るのは識別子以外の入力だけで、繰り返しても増えない
+        let distinct_non_identifiers = inputs.iter().filter(|s| !is_plain_identifier(s)).count();
+        assert_eq!(normalizer.memo().len(), distinct_non_identifiers);
+        assert!(!normalizer.memo().contains_key("sv"));
     }
 
     #[test]

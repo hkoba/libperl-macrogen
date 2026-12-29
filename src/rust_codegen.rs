@@ -14,7 +14,7 @@ use crate::infer_api::InferResult;
 use crate::intern::StringInterner;
 use crate::macro_infer::{MacroInferContext, MacroInferInfo, MacroParam, ParseResult};
 use crate::rust_decl::RustDeclDict;
-use crate::syn_codegen::normalize_parens;
+use crate::syn_codegen::ParenNormalizer;
 use crate::unified_type::UnifiedType;
 use crate::sexp::SexpPrinter;
 
@@ -1442,6 +1442,8 @@ pub struct RustCodegen<'a> {
     field_types: &'a FieldTypeMap,
     /// 逆引き表の「マージ済み」の層を引くか（`with_fields_dict` で true になる）
     use_merged_field_types: bool,
+    /// 括弧正規化の結果を覚える表（Driver が持つものを借りる。None なら毎回正規化する）
+    paren_normalizer: Option<&'a ParenNormalizer>,
     /// AST ダンプ対象関数名（デバッグ用）
     dump_ast_for: Option<String>,
     /// 型推論ダンプ対象関数名（デバッグ用）
@@ -1492,6 +1494,8 @@ pub struct CodegenDriver<'a, W: Write> {
     const_pointer_params: HashMap<InternedStr, HashSet<usize>>,
     /// bool を返すと判定されたマクロの集合
     bool_return_macros: HashSet<InternedStr>,
+    /// 括弧正規化の結果を覚える表（全関数の生成で共有する）
+    paren_normalizer: ParenNormalizer,
     /// 対象 perl が threaded build か（false なら my_perl 注入を抑止）
     perl_threaded: bool,
 }
@@ -1533,6 +1537,7 @@ impl<'a> RustCodegen<'a> {
             fields_dict: None,
             field_types,
             use_merged_field_types: false,
+            paren_normalizer: None,
             dump_ast_for: None,
             dump_types_for: None,
             const_pointer_positions: HashSet::new(),
@@ -1588,6 +1593,26 @@ impl<'a> RustCodegen<'a> {
         self.is_bool_return = is_bool;
         self.bool_return_macros = Some(bool_macros);
         self
+    }
+
+    /// 括弧正規化の結果を覚える表を設定
+    ///
+    /// 同じ表を複数の `RustCodegen` で共有すると、既に正規化した文字列を
+    /// 再び正規化せずに済む。設定しなくても生成結果は同じ。
+    pub(crate) fn with_paren_normalizer(mut self, normalizer: &'a ParenNormalizer) -> Self {
+        self.paren_normalizer = Some(normalizer);
+        self
+    }
+
+    /// 式文字列の括弧を正規化する（`syn_codegen::normalize_parens`）。
+    ///
+    /// この impl の中では自由関数を直接呼ばず、必ずここを通す（表を素通り
+    /// すると、同じ文字列を何度もパースし直すことになる）。
+    fn normalize_parens(&self, s: &str) -> String {
+        match self.paren_normalizer {
+            Some(normalizer) => normalizer.normalize(s),
+            None => crate::syn_codegen::normalize_parens(s),
+        }
     }
 
     /// フィールド名だけから型を引く（struct を特定できないときのフォールバック）
@@ -2909,25 +2934,25 @@ impl<'a> RustCodegen<'a> {
                 let mut syn_expr = self.build_syn_expr_with_type_hint(expr, Some(info), type_hint.as_deref());
 
                 if self.current_return_type.as_ref().is_some_and(|ut| ut.is_void()) {
-                    let s = normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
+                    let s = self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
                     self.writeln(&format!("{}{};", body_indent, s));
                 } else if self.current_return_type.as_ref().is_some_and(|ut| ut.is_bool())
                     && !self.is_bool_expr_with_dict(expr)
                     && !crate::syn_codegen::is_bool_syn_expr(&syn_expr) {
                     if self.is_pointer_expr_unified(expr, Some(info))
                         || self.infer_expr_type_unified(expr, Some(info)).is_some_and(|ut| ut.is_pointer()) {
-                        let s = normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
+                        let s = self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
                         // `!x.is_null()` 直付けだと x が cast の場合に
                         // `x as T.is_null()` と解釈される。必ず括弧で包む。
                         self.writeln(&format!("{}!({}).is_null()", body_indent, s));
                     } else {
                         syn_expr = crate::syn_codegen::wrap_as_bool(syn_expr);
-                        let s = normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
+                        let s = self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
                         self.writeln(&format!("{}{}", body_indent, s));
                     }
                 } else {
                     syn_expr = self.cast_return_syn_expr_if_needed(expr, Some(info), syn_expr);
-                    let s = normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
+                    let s = self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
                     self.writeln(&format!("{}{}", body_indent, s));
                 }
             }
@@ -4263,7 +4288,7 @@ impl<'a> RustCodegen<'a> {
                     for (i, arg) in args.iter().enumerate() {
                         if generics.contains_key(&(i as i32)) {
                             let syn_arg = self.build_syn_expr(arg, info);
-                            type_args.push(normalize_parens(&expr_to_string(&syn_arg)));
+                            type_args.push(self.normalize_parens(&expr_to_string(&syn_arg)));
                         } else {
                             value_args.push(self.build_arg_string_unified(arg, info, callee_name, value_idx));
                             value_idx += 1;
@@ -4293,7 +4318,7 @@ impl<'a> RustCodegen<'a> {
                     } else { vec![] };
                     for arg in args {
                         let arg_str = expr_to_string(&self.build_syn_expr(arg, info));
-                        a.push(normalize_parens(&arg_str));
+                        a.push(self.normalize_parens(&arg_str));
                     }
                     syn::parse_str(&format!("{}({})", name_str, a.join(", ")))
                         .unwrap_or_else(|_| int_lit(0))
@@ -4353,12 +4378,12 @@ impl<'a> RustCodegen<'a> {
                     let c = self.build_syn_expr(real_cond, info);
                     let c_str = expr_to_string(&c);
                     let cond_str = self.wrap_as_bool_condition(real_cond, &c_str, info);
-                    format!("assert!({}, \"{}\")", normalize_parens(&cond_str), msg)
+                    format!("assert!({}, \"{}\")", self.normalize_parens(&cond_str), msg)
                 } else {
                     let c = self.build_syn_expr(condition, info);
                     let c_str = expr_to_string(&c);
                     if is_boolean_expr(condition) || self.is_bool_expr_with_dict(condition) {
-                        format!("assert!({})", normalize_parens(&c_str))
+                        format!("assert!({})", self.normalize_parens(&c_str))
                     } else if self.is_pointer_expr_unified(condition, info)
                         || self.infer_expr_type_unified(condition, info).is_some_and(|ut| ut.is_pointer()) {
                         // `.is_null()` をくっつける際は受け手側を括弧で囲む。
@@ -4366,7 +4391,7 @@ impl<'a> RustCodegen<'a> {
                         // `!*(x.is_null())` と解釈されるため。
                         format!("assert!(!({}).is_null())", c_str)
                     } else {
-                        format!("assert!({} != 0)", normalize_parens(&c_str))
+                        format!("assert!({} != 0)", self.normalize_parens(&c_str))
                     }
                 };
                 let result = match kind {
@@ -4511,7 +4536,7 @@ impl<'a> RustCodegen<'a> {
                 syn_expr = self.cast_arg_syn_if_needed(syn_expr, actual_ty.as_deref(), &expected_ty);
             }
         }
-        normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
+        self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
     }
 
     /// 引数のキャスト挿入を syn::Expr レベルで実施。
@@ -4742,7 +4767,7 @@ impl<'a> RustCodegen<'a> {
     fn build_inc_dec_stmt(&mut self, inner: &Expr, info: Option<&MacroInferInfo>,
                           is_inc: bool, indent: &str) -> String {
         let (step, _lv) = self.build_inc_dec_step_expr(inner, info, is_inc);
-        let s = normalize_parens(&crate::syn_codegen::expr_to_string(&step));
+        let s = self.normalize_parens(&crate::syn_codegen::expr_to_string(&step));
         format!("{}{};", indent, s)
     }
 
@@ -4935,7 +4960,7 @@ impl<'a> RustCodegen<'a> {
     /// lvalue 用の文字列を構築（`build_lvalue_syn_expr` の文字列化版）
     fn build_lvalue_string(&mut self, expr: &Expr, info: Option<&MacroInferInfo>) -> String {
         let syn_expr = self.build_lvalue_syn_expr(expr, info);
-        normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
+        self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
     }
 
     /// build_syn_expr + type_hint 適用（generate_macro のトップレベル用）
@@ -4982,7 +5007,7 @@ impl<'a> RustCodegen<'a> {
                         if !self.is_bool_expr_with_dict(expr) && !is_bool_syn_expr(&syn_expr) {
                             syn_expr = wrap_as_bool(syn_expr);
                         }
-                        let s = normalize_parens(&expr_to_string(&syn_expr));
+                        let s = self.normalize_parens(&expr_to_string(&syn_expr));
                         return format!("{}return {};", indent, s);
                     }
                 }
@@ -4990,7 +5015,7 @@ impl<'a> RustCodegen<'a> {
         }
         let mut syn_expr = self.build_syn_expr(expr, info);
         syn_expr = self.cast_return_syn_expr_if_needed(expr, info, syn_expr);
-        let s = normalize_parens(&expr_to_string(&syn_expr));
+        let s = self.normalize_parens(&expr_to_string(&syn_expr));
         format!("{}return {};", indent, s)
     }
 
@@ -5118,7 +5143,7 @@ impl<'a> RustCodegen<'a> {
 
         match op {
             AssignOp::Assign => {
-                let r = normalize_parens(&expr_to_string(&r_syn));
+                let r = self.normalize_parens(&expr_to_string(&r_syn));
                 format!("{}{} = {};", indent, l, r)
             }
             AssignOp::AddAssign | AssignOp::SubAssign => {
@@ -5129,12 +5154,12 @@ impl<'a> RustCodegen<'a> {
                     let r = expr_to_string(&r_usize);
                     format!("{}{} = {}.{}({});", indent, l, l, method, r)
                 } else {
-                    let r = normalize_parens(&expr_to_string(&r_syn));
+                    let r = self.normalize_parens(&expr_to_string(&r_syn));
                     format!("{}{} {} {};", indent, l, assign_op_to_rust(*op), r)
                 }
             }
             _ => {
-                let r = normalize_parens(&expr_to_string(&r_syn));
+                let r = self.normalize_parens(&expr_to_string(&r_syn));
                 format!("{}{} {} {};", indent, l, assign_op_to_rust(*op), r)
             }
         }
@@ -5143,7 +5168,7 @@ impl<'a> RustCodegen<'a> {
     /// 式を文字列に変換（syn::Expr 経由で生成）
     fn build_expr_string(&mut self, expr: &Expr, info: Option<&MacroInferInfo>) -> String {
         let syn_expr = self.build_syn_expr(expr, info);
-        normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
+        self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
     }
 
     /// 文を Rust コードに変換（マクロ用）— 統一ヘルパーに委譲
@@ -5637,7 +5662,7 @@ impl<'a> RustCodegen<'a> {
                                 }
                             }
                         }
-                        let init_expr = normalize_parens(&crate::syn_codegen::expr_to_string(&init_syn));
+                        let init_expr = self.normalize_parens(&crate::syn_codegen::expr_to_string(&init_syn));
                         // null リテラルの場合は型推論に任せて std::ptr::null_mut()
                         let init_expr = if is_null_literal(expr) && ty.contains("*mut") {
                             "std::ptr::null_mut()".to_string()
@@ -5711,7 +5736,7 @@ impl<'a> RustCodegen<'a> {
                 let cond_str = self.build_expr_string(cond, None);
                 // 条件が既に bool なら != 0 を追加しない
                 let cond_bool = self.wrap_as_bool_condition_inline(cond, &cond_str);
-                let mut result = format!("{}if {} {{\n", indent, normalize_parens(&cond_bool));
+                let mut result = format!("{}if {} {{\n", indent, self.normalize_parens(&cond_bool));
                 let nested_indent = format!("{}    ", indent);
                 result.push_str(&self.stmt_to_rust_inline(then_stmt, &nested_indent));
                 result.push_str("\n");
@@ -5749,7 +5774,7 @@ impl<'a> RustCodegen<'a> {
                 // if 側 (:5822) と同様 normalize_parens で外側括弧を除去しないと
                 // `while (cond)` が unused_parens になる
                 let cond_bool = self.wrap_as_bool_condition_inline(cond, &cond_str);
-                let mut result = format!("{}while {} {{\n", indent, normalize_parens(&cond_bool));
+                let mut result = format!("{}while {} {{\n", indent, self.normalize_parens(&cond_bool));
                 let nested_indent = format!("{}    ", indent);
                 result.push_str(&self.stmt_to_rust_inline(body, &nested_indent));
                 result.push_str("\n");
@@ -5779,7 +5804,7 @@ impl<'a> RustCodegen<'a> {
                     let cond_str = self.build_expr_string(cond_expr, None);
                     // 条件が既に bool なら != 0 を追加しない (外側括弧除去は While と同様)
                     let cond_bool = self.wrap_as_bool_condition_inline(cond_expr, &cond_str);
-                    result.push_str(&format!("{}while {} {{\n", nested_indent, normalize_parens(&cond_bool)));
+                    result.push_str(&format!("{}while {} {{\n", nested_indent, self.normalize_parens(&cond_bool)));
                 } else {
                     result.push_str(&format!("{}loop {{\n", nested_indent));
                 }
@@ -5835,7 +5860,7 @@ impl<'a> RustCodegen<'a> {
                 // `!{}` 直付けだと `!a < b` のように優先順位で Lt が bind され、
                 // `cannot apply ! to pointer` 等の誤生成になる。
                 let break_cond = if is_boolean_expr(cond) {
-                    normalize_parens(&format!("!({})", cond_str))
+                    self.normalize_parens(&format!("!({})", cond_str))
                 } else {
                     format!("{} == 0", cond_str)
                 };
@@ -6095,6 +6120,7 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
             generatable_macros: HashSet::new(),
             const_pointer_params: HashMap::new(),
             bool_return_macros: HashSet::new(),
+            paren_normalizer: ParenNormalizer::new(),
             // デフォルトは threaded（後方互換）。`generate()` で
             // result.perl_build_mode から書き換える。
             perl_threaded: true,
@@ -6325,7 +6351,8 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                     &self.bindings_info, &known_symbols,
                     result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict),
                     &result.field_types,
-                ).with_perl_threaded(self.perl_threaded);
+                ).with_perl_threaded(self.perl_threaded)
+                    .with_paren_normalizer(&self.paren_normalizer);
                 let generated = codegen.generate_macro(info);
                 if generated.is_complete() && !generated.has_unresolved_names() {
                     self.generatable_macros.insert(name);
@@ -6397,6 +6424,7 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                 .with_dump_ast_for(self.config.dump_ast_for.clone())
                         .with_dump_types_for(self.config.dump_types_for.clone())
                 .with_fields_dict(&result.fields_dict)
+                .with_paren_normalizer(&self.paren_normalizer)
                 .with_bool_return(false, &self.bool_return_macros);
             let generated = codegen.generate_inline_fn(**name, func_def);
 
@@ -6747,6 +6775,7 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                         .with_dump_ast_for(self.config.dump_ast_for.clone())
                         .with_dump_types_for(self.config.dump_types_for.clone())
                         .with_fields_dict(&result.fields_dict)
+                        .with_paren_normalizer(&self.paren_normalizer)
                         .with_const_pointer_positions(const_positions)
                         .with_bool_return(is_bool, &self.bool_return_macros);
                     let generated = codegen.generate_macro(info);
@@ -6867,6 +6896,7 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                     let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, &self.bindings_info, known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict), &result.field_types)
                         .with_perl_threaded(self.perl_threaded)
                         .with_fields_dict(&result.fields_dict)
+                        .with_paren_normalizer(&self.paren_normalizer)
                         .with_const_pointer_positions(const_positions)
                         .with_bool_return(is_bool, &self.bool_return_macros);
                     let generated = codegen.generate_macro(info);
