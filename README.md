@@ -23,8 +23,12 @@ Or add to your `Cargo.toml`:
 
 ```toml
 [build-dependencies]
-libperl-macrogen = "0.1"
+libperl-macrogen = { version = "0.1", default-features = false }
 ```
+
+The default `cli` feature only builds the `libperl-macrogen` command-line
+tool. A build script that calls the library API doesn't need it, and
+`default-features = false` skips compiling `clap` and its dependencies.
 
 ## Apidoc data
 
@@ -41,6 +45,8 @@ sandbox, in air-gapped CI, etc.
   copied into `OUT_DIR` directly.
 - Advanced override: set `LIBPERL_APIDOC_URL` to download a different
   apidoc dataset (offline mirror, pre-release data, ...) instead.
+  The build script fetches it by running the `curl` command, so `curl`
+  must be installed and on `PATH` when this variable is set.
 
 ## Usage
 

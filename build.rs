@@ -5,7 +5,8 @@
 //! always has something to read. The selection logic is:
 //!
 //! 1. **`LIBPERL_APIDOC_URL` set** — explicit network override; download
-//!    from there. Useful for offline mirrors / pre-release apidoc data.
+//!    from there by running the `curl` command. Useful for offline
+//!    mirrors / pre-release apidoc data.
 //! 2. **`apidoc/` source dir present** — re-tar locally each build. This
 //!    is the development path: regenerating from the source means edits
 //!    to `apidoc/v5.X.json` propagate without touching the tarball.
@@ -120,26 +121,62 @@ fn write_empty_archive(dest: &Path) -> io::Result<()> {
 }
 
 /// ファイルをダウンロード
+///
+/// `curl` コマンドを呼ぶ（`create_local_archive` が `tar` コマンドを呼ぶのと
+/// 同じ流儀）。HTTP クライアントのクレートを build-dependency に持つと
+/// （0.1.16 までは ureq）、`LIBPERL_APIDOC_URL` を使わないビルドでも TLS
+/// スタックなど約 45 クレートのコンパイルを毎回払うことになるため。
 fn download_file(url: &str, dest: &Path) -> io::Result<()> {
-    let response = ureq::get(url)
-        .call()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    use std::process::Command;
 
-    if response.status() != 200 {
+    let output = Command::new("curl")
+        .args([
+            "--fail",       // HTTP 4xx / 5xx を失敗（終了コード 22）にする
+            "--silent",
+            "--show-error", // --silent でもエラーメッセージは stderr に出す
+            "--location",   // リダイレクトを追う（GitHub Releases は 302 を返す）
+            "--connect-timeout",
+            "30",
+            "--output",
+        ])
+        .arg(dest)
+        // URL は `--url` の値として渡す（`-` で始まってもオプションと解釈されない）
+        .arg("--url")
+        .arg(url)
+        .output()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "could not run the `curl` command (is it installed and on PATH?): {}",
+                    e
+                ),
+            )
+        })?;
+
+    if !output.status.success() {
+        // 失敗したとき、書きかけのファイルが残ることがある
+        let _ = std::fs::remove_file(dest);
         return Err(io::Error::new(
             io::ErrorKind::Other,
-            format!("HTTP error: {}", response.status()),
+            format!(
+                "curl failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
         ));
     }
 
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-
-    let mut file = File::create(dest)?;
-    file.write_all(&bytes)?;
+    // 本体が空の応答だと、curl は成功を返しつつ出力ファイルを作らないことがある。
+    // そのまま進むと include_bytes! が分かりにくいエラーになるので、ここで止める。
+    let size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        let _ = std::fs::remove_file(dest);
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "downloaded file is empty",
+        ));
+    }
 
     Ok(())
 }

@@ -1,5 +1,11 @@
 # CLI Usage Reference
 
+CLI (`libperl-macrogen` バイナリ、`src/main.rs`) は `cli` feature でビルドされる。
+`cli` は既定で有効なので、`cargo run` / `cargo build` / `cargo install` は
+そのまま使える。`--no-default-features` を付けるとライブラリだけがビルドされ、
+バイナリは作られない (`cargo run --no-default-features` は
+「requires the features: `cli`」で止まる)。
+
 ## Testing with samples/xs-wrapper.h
 
 The recommended way to test with `samples/xs-wrapper.h` is using the `--auto` option:

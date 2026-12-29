@@ -55,6 +55,15 @@
 //! for one-off / inspection use. Run with `--help` for the option
 //! summary.
 //!
+//! The binary is built by the `cli` feature, which is on by default.
+//! If you only use the library (for example from a build script), set
+//! `default-features = false` to skip compiling `clap`:
+//!
+//! ```toml
+//! [build-dependencies]
+//! libperl-macrogen = { version = "0.1", default-features = false }
+//! ```
+//!
 //! ## Apidoc data
 //!
 //! The crate bundles a pre-extracted snapshot of perlapi documentation
@@ -65,7 +74,8 @@
 //!
 //! For advanced use (e.g. testing an unreleased apidoc dataset on an
 //! offline mirror), set the `LIBPERL_APIDOC_URL` environment variable
-//! to override and download from there instead.
+//! to override and download from there instead. The build script
+//! fetches it by running the `curl` command, which must be on `PATH`.
 //!
 //! ## Status
 //!
