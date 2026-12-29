@@ -2,7 +2,7 @@
 
 - 作成: 2026-12-29
 - 対象: libperl-macrogen 0.1.16 (`7e9a1f6`)
-- 状態: **Step 0 を実装済み**（2026-12-29、ブランチ `perf-step0-determinism`。
+- 状態: **Step 0 を実装・検証済み**（2026-12-29、ブランチ `perf-step0-determinism`。
   結果は §4 Step 0 の「実施結果」）。判断 1 は (a) に決定。判断 2〜4 は
   未決で、Step 1 と Step 4 はその承認を得てから着手する
   （Signature Approval Rule）。
@@ -157,6 +157,14 @@ ICU 系など 45 クレートを引き込み、macrogen 本体のコンパイル
 | ① コンテキスト共有 | 386 億 (37.6%) | 7.9 秒 |
 | ① + ② `normalize_parens` のメモ化 | 317 億 (30.8%) | 6.3 秒 |
 | ① + ② + ③ マクロ生成の一本化 | 287 億 (27.9%) | 5.5 秒 |
+
+「現状」の命令数は **実行ごとに数 % 動く**（Step 0 の計測で判明。同等の
+コードで 1029 億と 1071 億）。`build_field_type_map` は型が衝突した名前を
+`HashSet` に記録するが、空の集合への `contains` はハッシュ計算を省くので、
+最初の衝突が struct の反復順の何番目で見つかるかで SipHash の回数が変わる。
+この関数は関数 1 個ごとに呼ばれるため、全体で 30〜40 億命令の差になる。
+①以降は表の構築が 1 回になるので、この揺れは残らない見込み。数 % の差を
+比べるときは、合計ではなく関数ごとの inclusive 値を使う。
 
 リリースビルドでは、交互に 3 回ずつ実行して 5.0〜5.6 秒 → 1.6〜2.4 秒。
 
@@ -327,10 +335,50 @@ Step 0〜4 が本体で、試作で効果と安全性を確認済み。Step 5〜
   比較。回数は `--rerun N`）。修正前のバイナリでは FAIL し、修正後は PASS。
 - 統合テスト相当（隔離した複製でのクリーンビルド、`-D warnings`）は成功。
   `macro_bindings.rs` は、`with_fields_dict` だけを直した時点とバイト一致した
-  （= 追加の修正は生成物を変えていない）。
+  （= 追加の修正は生成物を変えていない）。libperl-rs 0.4.11 の複製を
+  取り直して最終のソースでも実行し、同じ結果を得た。
 
 ホストでは、`topological_sort_for_resolve` の対象は 3,535 マクロで、循環の
 残りは 0 個だった。
+
+命令数（デバッグ、callgrind、`8d09bf4` で計測）への影響は、手を入れた関数の
+合計で **+8 億（+0.8%）**。
+
+| 関数 | 前 | 後 | 理由 |
+|---|---|---|---|
+| `with_fields_dict` | 93.5 億 | 104.1 億 | struct 125 個の並べ替えが関数 1 個ごとに走る。Step 1 で表の構築が 1 回になれば消える |
+| `topological_sort_for_resolve` | 7.0 億 | 1.8 億 | 残りの判定を `Vec::contains` から集合に変えた |
+| `analyze_all_macros` | 36.2 億 | 37.6 億 | マクロ定義の並べ替え |
+| `prescan_args` | 7.3 億 | 8.5 億 | 仮引数ごとの引き直し |
+
+合計は 1029 億 → 1071 億と 42 億増えて見えるが、うち 34 億は手を入れて
+いない `build_field_type_map` の実行ごとの揺れ（§3.5）。
+
+全 leg（`scripts/multi-perl.tcl --all --rerun 2`）:
+
+- 26 leg すべてでスモーク OK。検査項目ごとの判定（PASS / XFAIL）は、
+  2026-12-26 の実行（0.1.16 のリリース直前）と全 leg で同じだった。
+- `deterministic`（2 回再生成してバイト比較）は 26 leg とも PASS。
+  `[predefined]` の警告はどの leg でも出ていない。
+- `with_fields_dict` だけを直したソースでも全 leg を回した。26 leg とも、
+  出力は Step 0 全体のものとバイト一致した。追加の順序固定は、どの版の
+  Perl でも生成物を変えていない。
+- 基準出力を `tmp/perf-plan/baseline-step0-8d09bf4/` に退避した（git 管理外。
+  leg ごとの md5 は同ディレクトリの `MD5SUMS`。`8d09bf4` で
+  `scripts/multi-perl.tcl --all` を回せば作り直せる）。Step 1 以降は、全 leg で
+  これとのバイト一致を確認する。
+- 基準を採った後、`prescan_args` に手直しを 1 つ入れた（仮引数名が重複する
+  不正な定義でも、各引数を 1 度だけ展開する）。全 leg を回し直し、26 leg とも
+  基準とバイト一致した。
+
+下流ビルド（`scripts/multi-perl.tcl --downstream --libperl-rs <ローカルの
+checkout>`、libperl-rs 0.4.11）:
+
+- 代表 6 leg（5.30 / 5.36 / 5.42 の両モード）で、libperl-sys のビルドが
+  警告・エラー無しで通った。
+- 上の手直しの後に同じ 6 leg をビルドし直すと、`macro_bindings.rs` は
+  6 leg とも 1 回目とバイト一致した（build.rs 経由の生成も決定的）。
+- 生成物は `tmp/perf-plan/baseline-step0-8d09bf4/downstream/` に退避した。
 
 直していないもの:
 
@@ -386,24 +434,34 @@ Step 0 では (a) を入れる。(b) は全 leg の差分を見てから、別�
 
 - 内容: フィールド名 → 型の逆引き表を 1 回だけ組み立て、`RustCodegen` には
   参照で渡す。`BindingsInfo` と `bool_return_macros` も clone せず参照にする。
-  試行生成は「bindings のみ」の表、本番は「マージ済み」の表を使い、現行と
+  試行生成は「bindings のみ」の層、本番は「マージ済み」の層を引き、現行と
   同じ使い分けを保つ。
 - 効果: 命令数 −62%、デバッグ実行 17.5 → 7.9 秒（試作の実測）。
 - リスク: 低。ロジックの移動だけで、表の中身は変わらない。
 - シグネチャ案（承認事項）:
 
   ```rust
-  /// フィールド名 → 型の逆引き表（struct 不明時のフォールバック用）
-  pub struct FieldTypeMap { /* HashMap<String, UnifiedType> */ }
+  // 新モジュール src/field_type_map.rs
+
+  /// フィールド名 → 型の逆引き表（struct を特定できないメンバーアクセスの
+  /// フォールバック用）。2 層を持つ。
+  ///   - bindings のみ: bindings.rs の struct フィールドと bitfield getter。
+  ///     その名前を持つ全 struct で型が一致するものだけ
+  ///     （現 build_field_type_map と同じ規則）
+  ///   - マージ済み: 上に FieldsDict の struct メンバーを struct 名順の
+  ///     先勝ちで足したもの（現 with_fields_dict のマージと同じ規則）
+  pub struct FieldTypeMap { /* 2 つの HashMap<String, UnifiedType> */ }
 
   impl FieldTypeMap {
-      /// bindings.rs の struct フィールドと bitfield getter から構築
-      /// （現 build_field_type_map と同じ規則）
-      pub fn from_bindings(dict: Option<&RustDeclDict>) -> Self;
-      /// FieldsDict の struct メンバーを struct 名順に追加した表を返す
-      /// （現 with_fields_dict のマージと同じ規則）
-      pub fn merged_with(&self, dict: &FieldsDict, interner: &StringInterner) -> Self;
-      pub fn get(&self, field_name: &str) -> Option<&UnifiedType>;
+      /// 両方の層を 1 回で組み立てる
+      pub fn build(
+          rust_decl_dict: Option<&RustDeclDict>,
+          fields_dict: &FieldsDict,
+          interner: &StringInterner,
+      ) -> Self;
+      // 層を引くアクセサは crate 内部に留める（Step 3 で片方を消すため）
+      pub(crate) fn get_bindings_only(&self, field_name: &str) -> Option<&UnifiedType>;
+      pub(crate) fn get_merged(&self, field_name: &str) -> Option<&UnifiedType>;
   }
 
   impl<'a> RustCodegen<'a> {
@@ -415,20 +473,37 @@ Step 0 では (a) を入れる。(b) は全 leg の差分を見てから、別�
           known_symbols: &'a KnownSymbols,
           rust_decl_dict: Option<&'a RustDeclDict>,
           inline_fn_dict: Option<&'a InlineFnDict>,
-          field_type_map: &'a FieldTypeMap,      // 追加
+          field_types: &'a FieldTypeMap,         // 追加
       ) -> Self;
-      /// マージ済みの表を受け取る（インスタンスごとのマージをやめる）
-      pub fn with_fields_dict(self, dict: &'a FieldsDict, merged: &'a FieldTypeMap) -> Self;
+      /// シグネチャは今のまま。表のマージをやめ、引く層を「マージ済み」に
+      /// 切り替えるだけにする（呼ばなければ「bindings のみ」の層を引く）
+      pub fn with_fields_dict(self, dict: &'a FieldsDict) -> Self;
       pub fn with_bool_return(self, is_bool: bool, bool_macros: &'a HashSet<InternedStr>) -> Self;
   }
   ```
 
   `RustCodegen` は `lib.rs` から公開されているので、これは公開 API の
   変更になる。libperl-sys は `Pipeline` API しか使っていない。
+
+  層を 1 つの型にまとめるのは、Step 3 で「bindings のみ」の層が要らなく
+  なったときに、公開シグネチャを変えずに中身だけ消せるようにするため
+  （`FieldTypeMap` を層ごとに別の値にして `with_fields_dict` に 2 つ目の
+  引数を足す案だと、Step 3 でシグネチャをもう一度変えることになる）。
 - 表を組み立てる場所（承認事項）: 逆引き表は Phase 2 の産物
-  (`RustDeclDict` と `FieldsDict`) だけから決まるので、Pass Separation Rule
-  に従うなら Phase 2 の最後に作って `InferResult` に持たせるのが筋。
-  最小変更なら `CodegenDriver::generate()` の冒頭。
+  (`RustDeclDict` と `FieldsDict`) だけから決まる。
+  - **(A) Phase 2 に置く（推奨）**: `run_inference_with_preprocessor` の
+    最後で `FieldTypeMap::build` を呼び、`InferResult` に持たせる。
+    Pass Separation Rule（Phase 3 は `InferResult` を読むだけ）に沿う。
+
+    ```rust
+    pub struct InferResult {
+        // ...既存のフィールド...
+        /// フィールド名 → 型の逆引き表
+        pub field_types: FieldTypeMap,
+    }
+    ```
+  - (B) `CodegenDriver::generate()` の冒頭で作る: `InferResult` は変えない。
+    変更は最小だが、表の構築（解析）が Phase 3 に残る。
 - 併せて `InferredPipeline::generate` の出力を `BufWriter` で包む。
 - 更新する文書: `doc/architecture-rust-codegen.md`（`RustCodegen` の
   構築と `BindingsInfo` の節）、`doc/architecture-overview.md`。
@@ -450,8 +525,8 @@ Step 0 では (a) を入れる。(b) は全 leg の差分を見てから、別�
 - 内容: precompute の段階で本番設定のまま 1 回だけ生成し、結果を覚えておく。
   `generate_macros` は覚えた結果を使う。判定条件
   (`is_complete() && !has_unresolved_names()`) は現行のまま。
-  Step 1 の「bindings のみ」の表は不要になるので消し、`with_fields_dict`
-  は元の 1 引数に戻す。
+  Step 1 の「bindings のみ」の層は不要になるので消す（公開シグネチャは
+  変わらない）。
 - 効果: Step 2 後から命令数 −9%、デバッグ実行 6.3 → 5.5 秒。
 - 裏付け（5.42-threaded、試行 2,030 件）: 試行設定と本番設定で成否が
   食い違うマクロは 0 件。覚えた結果と本番の再生成結果は全件一致。
@@ -585,7 +660,8 @@ Step 3 までで実行時間の 4 割がプリプロセスになる。着手時�
    **→ 決定 (2026-12-29): (a)**。`lazysv.end` のような無名 struct の
    メンバー型を正しく引く件は、後で取り組む（§9）。
 2. **Step 1 のシグネチャと配置**: §4 Step 1 の案でよいか。逆引き表を
-   Phase 2 (`InferResult`) に置くか、`CodegenDriver::generate()` に置くか。
+   (A) Phase 2 (`InferResult`) に置く（推奨）か、(B) `CodegenDriver::generate()`
+   に置くか。
 3. **`LIBPERL_APIDOC_URL` の扱い**: (a) `curl` コマンドの呼び出しに
    置き換える（推奨）、(b) `apidoc-download` feature の optional 依存にする、
    (c) 機能ごと廃止する。
