@@ -34,6 +34,7 @@ codegen は `is_thx_dependent` 経路の挙動を切り替える。`CodegenDrive
 │  ・InlineFnDict (inline 関数辞書)                                   │
 │  ・EnumDict (enum バリアント辞書)                                   │
 │  ・RustDeclDict (bindings.rs 情報)                                  │
+│  ・FieldTypeMap (フィールド名から型を引く逆引き表)                  │
 └─────────────────────────────────────────────────────────────────────┘
                               │
                     ┌─────────┴─────────┐
@@ -96,6 +97,10 @@ pub struct BindingsInfo {
     pub bitfield_methods: HashMap<String, HashSet<String>>,
 }
 ```
+
+`CodegenDriver` が 1 つ持ち、`generate()` の冒頭で自動生成分（static 配列、
+自動生成 struct の bit-field アクセサ）を足す。`RustCodegen` には参照で貸す
+（関数ごとに clone しない）。
 
 ### 2. KnownSymbols - 既知シンボル集合
 
@@ -253,7 +258,8 @@ pub struct RustCodegen<'a> {
     interner: &'a StringInterner,
     enum_dict: &'a EnumDict,
     macro_ctx: &'a MacroInferContext,
-    bindings_info: BindingsInfo,            // bindings.rs 抽出情報
+    bindings_info: &'a BindingsInfo,        // bindings.rs 抽出情報（Driver から借りる）
+    field_types: &'a FieldTypeMap,          // フィールド名 → 型の逆引き表（InferResult から借りる）
     buffer: String,                         // 生成結果バッファ
     incomplete_count: usize,                // 不完全マーカー数
     current_type_param_map: HashMap<InternedStr, String>,   // ジェネリック型パラメータ
@@ -271,6 +277,11 @@ pub struct RustCodegen<'a> {
 #### 設計方針
 
 - **使い捨てインスタンス**: 各関数の生成ごとに新規作成
+- **不変なデータは参照で受け取る**: 1 回の実行で数千個作られるので、実行を
+  通じて変わらないデータ（`BindingsInfo`、`FieldTypeMap`、bool を返すマクロの
+  集合）を `new` / `with_*` の中で clone したり組み立てたりしない。0.1.16 までは
+  ここで逆引き表を毎回作り直しており、実行時間の 6 割を占めていた
+  （[plan/macrogen-performance-plan.md](plan/macrogen-performance-plan.md) の Step 1）
 - **不完全マーカー追跡**: 型が不明な箇所に `__UNKNOWN__` 等を出力し、カウント
 - **未解決シンボル検出**: `KnownSymbols` と照合して未定義シンボルを検出
 - **純粋な変換**: IO を持たず、結果を `GeneratedCode` として返す
@@ -492,11 +503,15 @@ fn generate_inline_fns(&mut self, result: &InferResult) -> io::Result<()> {
             continue;
         }
 
-        // 使い捨てインスタンスを作成
+        // 使い捨てインスタンスを作成（共有データはすべて参照で渡す）
         let codegen = RustCodegen::new(
             self.interner, self.enum_dict, self.macro_ctx,
-            self.bindings_info.clone(), &known_symbols,
-        );
+            &self.bindings_info, &known_symbols,
+            result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict),
+            &result.field_types,
+        )
+            .with_fields_dict(&result.fields_dict)
+            .with_bool_return(false, &self.bool_return_macros);
         let generated = codegen.generate_inline_fn(*name, func_def);
 
         if generated.is_complete() && generated.unresolved_names.is_empty() {
@@ -609,7 +624,7 @@ Phase 3 だけでなく、Phase 1 / Phase 2 にも掛かる (生成物はそれ�
 | 3 | inline 関数の生成順 | 名前順 |
 | 3 | 自動生成 struct / typedef alias | 名前順 |
 | 3 | `[CASCADE_UNAVAILABLE]` 等の依存先リスト、`use libc::{...}` | 名前順 |
-| 3 | フィールド名だけの逆引き表 (`with_fields_dict`) | struct 名順の先勝ち |
+| 2 | フィールド名だけの逆引き表 (`FieldTypeMap::build`) | struct 名順の先勝ち |
 | 3 | bitfield setter の引数型 (struct 不明時) | struct 名順で先頭の getter の型 |
 | 3 | 型パラメータ名の置換 (`substitute_type_params`) | パラメータ名順 |
 
@@ -619,15 +634,23 @@ Phase 3 だけでなく、Phase 1 / Phase 2 にも掛かる (生成物はそれ�
 ### フィールド名だけの逆引き表
 
 Member 式の型は、まず base 式の型から struct を特定して `FieldsDict` で引く。
-特定できないときだけ、フィールド名 → 型の逆引き表 (`field_type_map`) を使う。
-表は 2 段階で作る。
+特定できないときだけ、フィールド名 → 型の逆引き表
+(`FieldTypeMap`、`src/field_type_map.rs`) を使う。
 
-1. bindings.rs から (`build_field_type_map`): その名前を持つ全 struct で型が
-   一致するときだけ登録する。
-2. `FieldsDict` から (`with_fields_dict`): まだ無い名前を、struct 名順の先勝ちで
-   埋める。
+表は Phase 2 の最後 (`run_inference_with_preprocessor`) で 1 度だけ組み立て、
+`InferResult::field_types` に載せる。Phase 3 は参照で引くだけで、作り直さない。
+表は 2 層ある。
 
-2. は推測であり、候補の型が割れている名前では外れ得る (例: 無名 struct の
+1. **bindings のみ**: bindings.rs の struct フィールドと bitfield getter。
+   その名前を持つ全 struct で型が一致するときだけ登録する。
+2. **マージ済み**: 1. に `FieldsDict` の struct メンバーを足したもの。まだ無い
+   名前を、struct 名順の先勝ちで埋める。
+
+`RustCodegen` は既定で 1. を引き、`with_fields_dict()` を呼ぶと 2. を引く。
+`precompute_macro_generability()` の試行生成は 1.、本番の生成は 2. を使う
+(0.1.16 以前からの使い分け)。
+
+2. で足す分は推測であり、候補の型が割れている名前では外れ得る (例: 無名 struct の
 `lazysv.end` に、無関係な struct の整数型が当たる)。経緯と今後の課題は
 [doc/plan/macrogen-performance-plan.md](plan/macrogen-performance-plan.md) の
 Step 0 と §9。
@@ -643,7 +666,8 @@ Step 0 と §9。
   `test_topological_sort_for_resolve_is_name_ordered`、
   `test_get_typedef_for_struct_picks_first_interned`、
   `test_intern_names_is_name_ordered`、
-  `test_to_pp_config_orders_predefined_by_name`)。
+  `test_to_pp_config_orders_predefined_by_name`、
+  `field_type_map` の `merged_layer_takes_first_struct_by_name_and_keeps_bindings`)。
 
 ## ヘルパー関数
 

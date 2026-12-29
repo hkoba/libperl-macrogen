@@ -11,6 +11,7 @@ use crate::ast::{DerivedDecl, ExternalDecl, TypeSpec};
 use crate::c_fn_decl::{CFnDecl, CFnDeclDict, CParam};
 use crate::enum_dict::EnumDict;
 use crate::error::EnrichedCompileError;
+use crate::field_type_map::FieldTypeMap;
 use crate::fields_dict::FieldsDict;
 use crate::inline_fn::InlineFnDict;
 use crate::intern::InternedStr;
@@ -203,6 +204,12 @@ pub struct InferResult {
     pub infer_ctx: MacroInferContext,
     /// フィールド辞書
     pub fields_dict: FieldsDict,
+    /// フィールド名 → 型の逆引き表（struct を特定できないメンバーアクセスの
+    /// フォールバック用）。`rust_decl_dict` と `fields_dict` から Phase 2 の
+    /// 最後に 1 度だけ組み立てる。Phase 3 はこれを参照で引くだけで、
+    /// 作り直さない（`rust_decl_dict` や `fields_dict` を後から書き換える
+    /// 場合は、`FieldTypeMap::build` で作り直して差し替えること）。
+    pub field_types: FieldTypeMap,
     /// Enum 辞書
     pub enum_dict: EnumDict,
     /// インライン関数辞書
@@ -658,9 +665,14 @@ pub fn run_inference_with_preprocessor(
         &inline_fn_dict,
     );
 
+    // フィールド名 → 型の逆引き表を組み立てる。bindings.rs と FieldsDict は
+    // この時点で確定しており、以後は変わらない。
+    let field_types = FieldTypeMap::build(rust_decl_dict.as_ref(), &fields_dict, pp.interner());
+
     Ok(Some(InferResult {
         infer_ctx,
         fields_dict,
+        field_types,
         enum_dict,
         inline_fn_dict,
         apidoc,

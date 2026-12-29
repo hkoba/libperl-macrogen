@@ -79,6 +79,7 @@ pub mod ast;
 pub mod c_fn_decl;
 pub mod error;
 pub mod enum_dict;
+pub mod field_type_map;
 pub mod fields_dict;
 pub mod global_const_dict;
 pub mod infer_api;
@@ -125,6 +126,7 @@ pub use infer_api::{
 };
 pub use ast::*;
 pub use error::{CompileError, DisplayLocation, LexError, PPError, ParseError, Result};
+pub use field_type_map::FieldTypeMap;
 pub use fields_dict::FieldsDict;
 pub use inline_fn::InlineFnDict;
 pub use intern::{InternedStr, StringInterner};

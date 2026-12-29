@@ -36,7 +36,7 @@
 //! ```
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use crate::perl_config::{get_perl_config, PerlConfigError, get_default_target_dir};
@@ -760,7 +760,12 @@ impl InferredPipeline {
     }
 
     /// Phase 3: コード生成
-    pub fn generate<W: Write>(self, mut writer: W) -> Result<GeneratedPipeline, PipelineError> {
+    pub fn generate<W: Write>(self, writer: W) -> Result<GeneratedPipeline, PipelineError> {
+        // 生成は行単位の小さな書き込みを数万回行う。呼び出し側が `File` のような
+        // バッファ無しの writer を渡しても write システムコールが行数分に
+        // ならないよう、ここで包む。
+        let mut writer = BufWriter::new(writer);
+
         let rust_codegen_config = self.codegen_config.to_rust_codegen_config();
 
         let bindings_info = self.result.rust_decl_dict.as_ref()
@@ -792,6 +797,10 @@ impl InferredPipeline {
         // TODO: strict_rustfmt の処理
         // 現状は CodegenDriver が rustfmt を呼び出さないため、
         // ここで別途 rustfmt を実行する必要がある
+
+        // バッファに残っている出力を書き切る。書き込みエラーはここで返る
+        // （BufWriter の drop 任せにするとエラーが捨てられる）。
+        writer.flush()?;
 
         // require-codegen リストの検証。出力を書き切った後に行う
         // （違反時も生成物を診断に使えるようにするため）

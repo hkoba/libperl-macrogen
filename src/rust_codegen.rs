@@ -9,6 +9,7 @@ use crate::ast::{AssertKind, AssignOp, BinOp, BlockItem, CompoundStmt, Declarati
 
 use crate::intern::InternedStr;
 use crate::enum_dict::EnumDict;
+use crate::field_type_map::FieldTypeMap;
 use crate::infer_api::InferResult;
 use crate::intern::StringInterner;
 use crate::macro_infer::{MacroInferContext, MacroInferInfo, MacroParam, ParseResult};
@@ -1125,61 +1126,12 @@ pub fn mark_lvalue_mut(expr: &Expr, params: &HashSet<InternedStr>, result: &mut 
 // (旧 collect_mut_params 系は Phase 2 の crate::local_usage へ移設した。
 //  GH #16/#22/#23 — Pass Separation Rule)
 
-/// 構造体フィールド名 → 型の逆引きマップを構築
-/// 全構造体で同名フィールドの型が一致する場合のみ含む
 /// 型文字列が関数ポインタ形式（裸 fn または `Option<...fn(...)>`）かを判定する。
 ///
 /// `quote::ToTokens` 経由の出力は `fn (` のようにスペースが入ることがあるため、
 /// `fn(` と `fn (` の両方を許容する。
 fn type_str_is_fn_pointer(ty_str: &str) -> bool {
     ty_str.contains("fn(") || ty_str.contains("fn (")
-}
-
-fn build_field_type_map(dict: Option<&RustDeclDict>) -> HashMap<String, UnifiedType> {
-    let mut map: HashMap<String, UnifiedType> = HashMap::new();
-    let mut conflicts: HashSet<String> = HashSet::new();
-    if let Some(dict) = dict {
-        for st in dict.structs.values() {
-            for field in &st.fields {
-                if conflicts.contains(&field.name) {
-                    continue;
-                }
-                match map.entry(field.name.clone()) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(field.uty.clone());
-                    }
-                    std::collections::hash_map::Entry::Occupied(e) => {
-                        if e.get() != &field.uty {
-                            conflicts.insert(field.name.clone());
-                            e.remove();
-                        }
-                    }
-                }
-            }
-        }
-        // bitfield アクセサ getter の戻り値型を統合。
-        // C ソースの `(*o).op_type` （Member 式）は意味的に「op_type フィールド」
-        // 相当だが、bindings.rs では bitfield アクセサ getter (`pub fn op_type(&self) -> U16`)
-        // として現れる。型推論では同名のフィールドアクセスと同じ扱いで OK。
-        for ((_struct, method), ret_ty) in &dict.bitfield_method_types {
-            if conflicts.contains(method) {
-                continue;
-            }
-            let uty = UnifiedType::from_rust_str(ret_ty);
-            match map.entry(method.clone()) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(uty);
-                }
-                std::collections::hash_map::Entry::Occupied(e) => {
-                    if e.get() != &uty {
-                        conflicts.insert(method.clone());
-                        e.remove();
-                    }
-                }
-            }
-        }
-    }
-    map
 }
 
 /// コード生成の設定
@@ -1453,8 +1405,8 @@ pub struct RustCodegen<'a> {
     enum_dict: &'a EnumDict,
     /// マクロ推論コンテキスト（THX マクロ呼び出し判定用）
     macro_ctx: &'a MacroInferContext,
-    /// bindings.rs から抽出した情報
-    bindings_info: BindingsInfo,
+    /// bindings.rs から抽出した情報（Driver が持つものを借りる）
+    bindings_info: &'a BindingsInfo,
     /// 内部バッファ（生成結果を蓄積）
     buffer: String,
     /// 不完全マーカーの生成回数
@@ -1486,8 +1438,10 @@ pub struct RustCodegen<'a> {
     inline_fn_dict: Option<&'a crate::inline_fn::InlineFnDict>,
     /// FieldsDict への参照（共通フィールドマクロの canonical type 参照用）
     fields_dict: Option<&'a crate::fields_dict::FieldsDict>,
-    /// 構造体フィールド名 → 型の逆引きマップ
-    field_type_map: HashMap<String, UnifiedType>,
+    /// フィールド名 → 型の逆引き表（Phase 2 で構築済み。`field_type_by_name` で引く）
+    field_types: &'a FieldTypeMap,
+    /// 逆引き表の「マージ済み」の層を引くか（`with_fields_dict` で true になる）
+    use_merged_field_types: bool,
     /// AST ダンプ対象関数名（デバッグ用）
     dump_ast_for: Option<String>,
     /// 型推論ダンプ対象関数名（デバッグ用）
@@ -1504,8 +1458,9 @@ pub struct RustCodegen<'a> {
     codegen_errors: Vec<String>,
     /// このマクロが bool を返すと判定されたか
     is_bool_return: bool,
-    /// codegen で bool を返すと判定されたマクロの集合（呼び出し先の bool 判定用）
-    bool_return_macros: HashSet<InternedStr>,
+    /// codegen で bool を返すと判定されたマクロの集合（呼び出し先の bool 判定用）。
+    /// `with_bool_return` を呼ぶまでは None（= 空集合扱い）
+    bool_return_macros: Option<&'a HashSet<InternedStr>>,
     /// 対象 perl が threaded build か（false なら my_perl 注入を抑止）
     perl_threaded: bool,
 }
@@ -1543,14 +1498,19 @@ pub struct CodegenDriver<'a, W: Write> {
 
 impl<'a> RustCodegen<'a> {
     /// 新しい単一関数用コード生成器を作成
+    ///
+    /// 関数 1 個ごとに作り直すので、実行を通じて変わらないデータ
+    /// （`bindings_info` と `field_types`）は参照で受け取る。ここで clone や
+    /// 組み立てをすると、その分が関数の個数（数千）倍になる。
     pub fn new(
         interner: &'a StringInterner,
         enum_dict: &'a EnumDict,
         macro_ctx: &'a MacroInferContext,
-        bindings_info: BindingsInfo,
+        bindings_info: &'a BindingsInfo,
         known_symbols: &'a KnownSymbols,
         rust_decl_dict: Option<&'a RustDeclDict>,
         inline_fn_dict: Option<&'a crate::inline_fn::InlineFnDict>,
+        field_types: &'a FieldTypeMap,
     ) -> Self {
         Self {
             interner,
@@ -1571,12 +1531,13 @@ impl<'a> RustCodegen<'a> {
             rust_decl_dict,
             inline_fn_dict,
             fields_dict: None,
-            field_type_map: build_field_type_map(rust_decl_dict),
+            field_types,
+            use_merged_field_types: false,
             dump_ast_for: None,
             dump_types_for: None,
             const_pointer_positions: HashSet::new(),
             is_bool_return: false,
-            bool_return_macros: HashSet::new(),
+            bool_return_macros: None,
             mut_local_names: HashSet::new(),
             current_local_usage: None,
             unused_param_names: HashSet::new(),
@@ -1605,33 +1566,14 @@ impl<'a> RustCodegen<'a> {
     }
 
     /// FieldsDict への参照を設定
+    ///
+    /// 併せて、フィールド名だけの逆引き表で引く層を「マージ済み」に切り替える
+    /// （bindings.rs に無い自動生成 struct (body_details 等) のフィールド型も
+    /// Member 式の型推論で使えるようになる）。呼ばなければ「bindings のみ」の
+    /// 層を引く。層の中身と作り方は `crate::field_type_map::FieldTypeMap`。
     pub fn with_fields_dict(mut self, dict: &'a crate::fields_dict::FieldsDict) -> Self {
         self.fields_dict = Some(dict);
-        // bindings.rs に無い自動生成 struct (body_details 等) の
-        // フィールド型を field_type_map にマージし、Member 式の型推論で
-        // 利用できるようにする。bindings.rs 側で既に登録されている
-        // フィールドは優先する。
-        //
-        // 同名フィールドが複数の struct にあるときは「先に見た struct の型」が
-        // 残る (先勝ち)。`iter_struct_defs()` は HashMap の反復で順序が実行ごとに
-        // 変わるため、struct 名の文字列順に並べてから回す。こうしないと
-        // 生成物が実行ごとに揺れる (例: `flags` が am_table の U8 になるか
-        // clone_params の UV になるか)。
-        // 経緯と「型が割れる名前は登録しない」案との比較は
-        // doc/plan/macrogen-performance-plan.md の Step 0。
-        let mut defs: Vec<_> = dict.iter_struct_defs().collect();
-        defs.sort_by(|a, b| self.interner.get(*a.0).cmp(self.interner.get(*b.0)));
-        for (_name, def) in defs {
-            for m in &def.members {
-                let member_name = self.interner.get(m.name).to_string();
-                if self.field_type_map.contains_key(&member_name) {
-                    continue;
-                }
-                let rust_ty = m.type_repr.to_rust_string(self.interner);
-                self.field_type_map
-                    .insert(member_name, UnifiedType::from_rust_str(&rust_ty));
-            }
-        }
+        self.use_merged_field_types = true;
         self
     }
 
@@ -1642,10 +1584,24 @@ impl<'a> RustCodegen<'a> {
     }
 
     /// bool 戻り値フラグと bool マクロ集合を設定
-    pub fn with_bool_return(mut self, is_bool: bool, bool_macros: HashSet<InternedStr>) -> Self {
+    pub fn with_bool_return(mut self, is_bool: bool, bool_macros: &'a HashSet<InternedStr>) -> Self {
         self.is_bool_return = is_bool;
-        self.bool_return_macros = bool_macros;
+        self.bool_return_macros = Some(bool_macros);
         self
+    }
+
+    /// フィールド名だけから型を引く（struct を特定できないときのフォールバック）
+    fn field_type_by_name(&self, field_name: &str) -> Option<&'a UnifiedType> {
+        if self.use_merged_field_types {
+            self.field_types.get_merged(field_name)
+        } else {
+            self.field_types.get_bindings_only(field_name)
+        }
+    }
+
+    /// codegen で bool を返すと判定されたマクロか
+    fn is_bool_return_macro(&self, name: &InternedStr) -> bool {
+        self.bool_return_macros.is_some_and(|set| set.contains(name))
     }
 
     /// 指定された関数名が AST ダンプ対象かどうかを判定し、対象なら AST をコメントとして出力
@@ -1959,7 +1915,7 @@ impl<'a> RustCodegen<'a> {
             ExprKind::Member { expr: base, member } | ExprKind::PtrMember { expr: base, member } => {
                 // まず base 式の型から struct を特定し、fields_dict で
                 // メンバ型を正確に引く (同名フィールドが別 struct に存在する
-                // 場合の誤解決を避ける)。見つからなければ field_type_map に
+                // 場合の誤解決を避ける)。見つからなければフィールド名の逆引き表に
                 // フォールバック。
                 let resolve_struct_name = |this: &Self| -> Option<String> {
                     // マクロ推論の type_env を優先
@@ -1996,7 +1952,7 @@ impl<'a> RustCodegen<'a> {
                 // 別 struct に存在するケースの誤解決を避けるため struct 名で
                 // 限定)。ただし C 側で `[T; SVt_LAST]` のようにサイズが定数式で
                 // 未解決の場合は `*mut T` になり配列情報を失うので、
-                // field_type_map (bindings.rs 由来の Array) の方を優先する
+                // フィールド名の逆引き表 (bindings.rs 由来の Array) の方を優先する
                 // フォールバックを組み合わせる。
                 let fd_ty: Option<UnifiedType> = self.fields_dict.and_then(|fd| {
                     let struct_name_str = resolve_struct_name(self)?;
@@ -2008,8 +1964,8 @@ impl<'a> RustCodegen<'a> {
                     }
                     Some(UnifiedType::from_rust_str(&rust_ty))
                 });
-                let ftm_ty = self.field_type_map.get(member_str).cloned();
-                // field_type_map が配列で fields_dict がポインタなら ftm を採用。
+                let ftm_ty = self.field_type_by_name(member_str).cloned();
+                // 逆引き表が配列で fields_dict がポインタなら ftm を採用。
                 // (SVt_LAST のような unresolved サイズで fields_dict が配列情報を失うケース)
                 match (&fd_ty, &ftm_ty) {
                     (Some(fd_ut), Some(ftm_ut))
@@ -2186,7 +2142,7 @@ impl<'a> RustCodegen<'a> {
             ExprKind::AddrOf(_) => true,
             ExprKind::Member { member, .. } | ExprKind::PtrMember { member, .. } => {
                 let member_str = self.interner.get(*member);
-                self.field_type_map.get(member_str).is_some_and(|ut| ut.is_pointer())
+                self.field_type_by_name(member_str).is_some_and(|ut| ut.is_pointer())
             }
             ExprKind::Deref(inner) => {
                 if let Some(ut) = self.infer_expr_type_unified(inner, info) {
@@ -2239,11 +2195,11 @@ impl<'a> RustCodegen<'a> {
     /// 起こすため、呼出側で `.is_some()`/`.is_none()` に変換する。
     fn is_option_fn_pointer_expr(&self, expr: &Expr, info: Option<&MacroInferInfo>) -> bool {
         // Member/PtrMember の直接フォールバック: infer が None を返す
-        // （inline 関数のローカル変数など）場合に備えて、field_type_map で
+        // （inline 関数のローカル変数など）場合に備えて、フィールド名の逆引き表で
         // フィールド名から直接 fn pointer 型か確認する。
         if let ExprKind::Member { member, .. } | ExprKind::PtrMember { member, .. } = &expr.kind {
             let member_str = self.interner.get(*member);
-            if let Some(ut) = self.field_type_map.get(member_str) {
+            if let Some(ut) = self.field_type_by_name(member_str) {
                 let ty_str = ut.to_rust_string();
                 if type_str_is_fn_pointer(&ty_str) {
                     return true;
@@ -2289,7 +2245,7 @@ impl<'a> RustCodegen<'a> {
         // フィールドが bool 型なら != 0 不要
         if let ExprKind::Member { member, .. } | ExprKind::PtrMember { member, .. } = &expr.kind {
             let member_str = self.interner.get(*member);
-            if let Some(ut) = self.field_type_map.get(member_str) {
+            if let Some(ut) = self.field_type_by_name(member_str) {
                 if ut.is_bool() {
                     return expr_str.to_string();
                 }
@@ -2307,7 +2263,7 @@ impl<'a> RustCodegen<'a> {
             return expr_str.to_string();
         }
         // Option<fn(...)> は `!= 0` で比較できず、真偽判定は .is_some()。
-        // field_type_map 経由でフィールド名から検出する。
+        // フィールド名の逆引き表経由で検出する。
         if self.is_option_fn_pointer_expr(expr, info) {
             return format!("{}.is_some()", expr_str);
         }
@@ -2619,7 +2575,7 @@ impl<'a> RustCodegen<'a> {
         // フィールドが bool 型
         if let ExprKind::Member { member, .. } | ExprKind::PtrMember { member, .. } = &expr.kind {
             let member_str = self.interner.get(*member);
-            if let Some(ut) = self.field_type_map.get(member_str) {
+            if let Some(ut) = self.field_type_by_name(member_str) {
                 if ut.is_bool() {
                     return true;
                 }
@@ -2629,7 +2585,7 @@ impl<'a> RustCodegen<'a> {
         if let ExprKind::Call { func, .. } = &expr.kind {
             if let ExprKind::Ident(name) = &func.kind {
                 // 0. codegen で bool と判定されたマクロ
-                if self.bool_return_macros.contains(name) {
+                if self.is_bool_return_macro(name) {
                     return true;
                 }
                 let func_name = self.interner.get(*name);
@@ -2658,7 +2614,7 @@ impl<'a> RustCodegen<'a> {
         }
         // MacroCall の場合も bool_return_macros をチェック
         if let ExprKind::MacroCall { name, .. } = &expr.kind {
-            if self.bool_return_macros.contains(name) {
+            if self.is_bool_return_macro(name) {
                 return true;
             }
         }
@@ -4654,7 +4610,7 @@ impl<'a> RustCodegen<'a> {
     /// 2. そのフィールドが「関数ポインタ」と判定できる
     ///    - 第一に共通フィールドマクロ（`_XPVCV_COMMON` 等）由来の canonical
     ///      type で判定（C ソース由来）
-    ///    - フォールバックとして bindings.rs 由来の `field_type_map` で判定
+    ///    - フォールバックとしてフィールド名の逆引き表 (`FieldTypeMap`) で判定
     ///      （文字列ヒューリスティク: `fn(` を含む）
     ///
     /// 当てはまらなければ `None` を返し、呼び出し側は通常の Call 生成パスへ進む。
@@ -4683,7 +4639,7 @@ impl<'a> RustCodegen<'a> {
         // typedef（例: `share_proc_t`）の場合は RustDeclDict.types で解決する。
         if !is_fn_ptr {
             let field_name = self.interner.get(member_id);
-            if let Some(ut) = self.field_type_map.get(field_name) {
+            if let Some(ut) = self.field_type_by_name(field_name) {
                 let ty_str = ut.to_rust_string();
                 if type_str_is_fn_pointer(&ty_str) {
                     is_fn_ptr = true;
@@ -6366,8 +6322,9 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                 // 実際に codegen を試行して完全性を確認
                 let codegen = RustCodegen::new(
                     self.interner, self.enum_dict, self.macro_ctx,
-                    self.bindings_info.clone(), &known_symbols,
+                    &self.bindings_info, &known_symbols,
                     result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict),
+                    &result.field_types,
                 ).with_perl_threaded(self.perl_threaded);
                 let generated = codegen.generate_macro(info);
                 if generated.is_complete() && !generated.has_unresolved_names() {
@@ -6435,12 +6392,12 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                 continue;
             }
 
-            let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, self.bindings_info.clone(), known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict))
+            let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, &self.bindings_info, known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict), &result.field_types)
                 .with_perl_threaded(self.perl_threaded)
                 .with_dump_ast_for(self.config.dump_ast_for.clone())
                         .with_dump_types_for(self.config.dump_types_for.clone())
                 .with_fields_dict(&result.fields_dict)
-                .with_bool_return(false, self.bool_return_macros.clone());
+                .with_bool_return(false, &self.bool_return_macros);
             let generated = codegen.generate_inline_fn(**name, func_def);
 
             if generated.has_unresolved_names() {
@@ -6785,13 +6742,13 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                     let const_positions = self.const_pointer_params.get(&name)
                         .cloned().unwrap_or_default();
                     let is_bool = self.bool_return_macros.contains(&name);
-                    let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, self.bindings_info.clone(), known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict))
+                    let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, &self.bindings_info, known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict), &result.field_types)
                         .with_perl_threaded(self.perl_threaded)
                         .with_dump_ast_for(self.config.dump_ast_for.clone())
                         .with_dump_types_for(self.config.dump_types_for.clone())
                         .with_fields_dict(&result.fields_dict)
                         .with_const_pointer_positions(const_positions)
-                        .with_bool_return(is_bool, self.bool_return_macros.clone());
+                        .with_bool_return(is_bool, &self.bool_return_macros);
                     let generated = codegen.generate_macro(info);
 
                     if generated.has_unresolved_names() {
@@ -6907,11 +6864,11 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                     let const_positions = self.const_pointer_params.get(&name)
                         .cloned().unwrap_or_default();
                     let is_bool = self.bool_return_macros.contains(&name);
-                    let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, self.bindings_info.clone(), known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict))
+                    let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, &self.bindings_info, known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict), &result.field_types)
                         .with_perl_threaded(self.perl_threaded)
                         .with_fields_dict(&result.fields_dict)
                         .with_const_pointer_positions(const_positions)
-                        .with_bool_return(is_bool, self.bool_return_macros.clone());
+                        .with_bool_return(is_bool, &self.bool_return_macros);
                     let generated = codegen.generate_macro(info);
                     for line in generated.code.lines() {
                         writeln!(self.writer, "// {}", line)?;

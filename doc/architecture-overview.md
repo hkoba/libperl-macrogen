@@ -44,6 +44,8 @@
 │  ├─ Step 4.6: inline 関数可用性チェック  → [Inline 関数処理]             │
 │  ├─ Step 4.7: クロスドメイン推移閉包     → [Inline 関数処理]             │
 │  └─ Step 5-6: 依存順型推論             → [意味解析と型推論]             │
+│                                                                         │
+│  推論の最後に FieldTypeMap を構築      → [Rust コード生成]              │
 └────────────────────────────────┬────────────────────────────────────────┘
                                  │
                                  ▼
@@ -176,6 +178,11 @@ MacroInferContext                    InlineFnDict
 │     └─ param_constraints           ├─ field_to_structs
 │     └─ return_constraints          ├─ field_types
 │                                    └─ consistent_type_cache
+
+                                     FieldTypeMap (フィールド名 → 型の逆引き表)
+                                     ├─ bindings のみの層
+                                     └─ マージ済みの層 (+ FieldsDict)
+
 CodegenDriver
 ├─ bindings_info: BindingsInfo       KnownSymbols
 ├─ successfully_generated_inlines    └─ names: HashSet<String>
