@@ -264,7 +264,12 @@ pub fn run_inference_with_preprocessor(
 
     // bindings.rs の定数名を展開抑制に登録
     if let Some(ref dict) = rust_decl_dict {
-        for name in dict.consts.keys() {
+        // 名前順に intern する。`consts` は HashMap で、反復順のままだと intern 順
+        // (= InternedStr の大小) が実行ごとに変わる。ここはヘッダを読む前なので、
+        // これらの名前 (大半は perl のマクロ名でもある) の ID はここで決まる。
+        let mut const_names: Vec<&String> = dict.consts.keys().collect();
+        const_names.sort_unstable();
+        for name in const_names {
             let interned = pp.interner_mut().intern(name);
             pp.add_skip_expand_macro(interned);
         }
@@ -471,6 +476,12 @@ pub fn run_inference_with_preprocessor(
         let mut macro_bodies: Vec<(InternedStr, Vec<crate::token::Token>)> = collector
             .map(|c| c.bodies.into_iter().collect())
             .unwrap_or_default();
+        // `bodies` は HashMap。`build_common_macro_fields` は同じフィールド名を
+        // 宣言するマクロが複数あると後勝ちなので、マクロ名順に固定する。
+        {
+            let interner = pp.interner();
+            macro_bodies.sort_by(|a, b| interner.get(a.0).cmp(interner.get(b.0)));
+        }
         // perl 共通マクロ本体内に現れる `pTHX_` / `pTHX` トークンは関数ポインタ
         // シグネチャ内のスレッド対応マクロ。本体パース時は意味的に空に展開
         // されるべきなのでトークンレベルで除去する。
@@ -595,10 +606,17 @@ pub fn run_inference_with_preprocessor(
     // 欠く (例: <=5.36 の XopENTRYCUSTOM は型無し `which` — 5.38 で上流修正)
     // ため、arg_type_override で補った token 注釈はここで拾う必要がある。
     {
-        let dict_token_macros: Vec<InternedStr> = apidoc
+        // apidoc の entries は HashMap。名前順に並べてから intern する
+        // (未 intern の名前の ID を反復順から切り離す)。
+        let mut token_macro_names: Vec<&String> = apidoc
             .iter()
             .filter(|(_, entry)| entry.has_token_arg())
-            .map(|(name, _)| pp.interner_mut().intern(name))
+            .map(|(name, _)| name)
+            .collect();
+        token_macro_names.sort_unstable();
+        let dict_token_macros: Vec<InternedStr> = token_macro_names
+            .into_iter()
+            .map(|name| pp.interner_mut().intern(name))
             .collect();
         pp.add_explicit_expand_macros(dict_token_macros);
     }

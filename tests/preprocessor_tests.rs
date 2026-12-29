@@ -410,3 +410,33 @@ fn test_macro_param_keyword_does_not_error() {
     assert_eq!(tokens.len(), 3);
     assert_eq!(tokens[0].1, "int");
 }
+
+/// 関数マクロの実引数は、仮引数の宣言順に事前展開 (prescan) される。
+///
+/// 実引数の展開は展開禁止集合などの状態を共有するので、順序が変わると展開
+/// 結果も変わる。以前は HashMap の反復順で展開していて、相互再帰するマクロを
+/// 2 つの引数に渡すと実行ごとに結果が変わった。
+///
+/// ここでは「何度やっても同じトークン列になる」ことだけを確かめる。展開結果
+/// そのものは gcc と一致しない既知の問題があるので、値は固定しない。
+#[test]
+fn test_macro_arg_prescan_order_is_deterministic() {
+    let sources = [
+        // 相互再帰するオブジェクトマクロを 2 つの引数に渡す
+        "#define foo bar\n#define bar (foo + 1)\n#define M(a, b) a, b\nint v[] = { M(bar, foo) };\n",
+        // 同じ実引数トークンを 2 つの引数で使う
+        "#define Z F\n#define F(p) p + 1\n#define G(p) p(3)\n#define PAIR(a, b) a, b\n\
+         #define TWICE(p) PAIR(F(p), G(p))\nint w[] = { TWICE(Z) };\n",
+    ];
+
+    for source in sources {
+        let expand = || -> Vec<String> {
+            let mut pp = preprocess(source);
+            collect_tokens(&mut pp).into_iter().map(|(_, text)| text).collect()
+        };
+        let first = expand();
+        for _ in 0..31 {
+            assert_eq!(expand(), first, "expansion differs between runs for:\n{}", source);
+        }
+    }
+}

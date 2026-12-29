@@ -611,15 +611,16 @@ impl FieldsDict {
 
     /// 構造体名から typedef 名を取得（逆引き）
     ///
-    /// 同じ構造体に複数の typedef がある場合は最初に見つかったものを返す。
+    /// 同じ構造体に複数の typedef がある場合は、名前が最初に intern された
+    /// もの (= 入力で最初に現れた名前) を返す。HashMap の反復順で「最初に
+    /// 見つかったもの」を返すと、実行ごとに違う typedef が選ばれてしまう。
     /// typedef が登録されていない場合は None。
     pub fn get_typedef_for_struct(&self, struct_name: InternedStr) -> Option<InternedStr> {
-        for (typedef_name, s_name) in &self.typedef_to_struct {
-            if *s_name == struct_name {
-                return Some(*typedef_name);
-            }
-        }
-        None
+        self.typedef_to_struct
+            .iter()
+            .filter(|(_, s_name)| **s_name == struct_name)
+            .map(|(typedef_name, _)| *typedef_name)
+            .min()
     }
 
     /// 登録された typedef の数を取得
@@ -845,7 +846,11 @@ impl FieldsDict {
         let mut acc: HashMap<InternedStr, String> = HashMap::new();
         let mut conflicts: HashSet<InternedStr> = HashSet::new();
 
-        for rust_struct in rust_dict.structs.values() {
+        // struct 名順に回す (フィールド名の intern 順を HashMap の反復順から
+        // 切り離す。acc / conflicts の結果自体は順序に依らない)。
+        let mut rust_structs: Vec<_> = rust_dict.structs.iter().collect();
+        rust_structs.sort_unstable_by_key(|(name, _)| *name);
+        for (_, rust_struct) in rust_structs {
             for field in &rust_struct.fields {
                 let id = interner.intern(&field.name);
                 if !target_names.contains(&id) {
@@ -1010,7 +1015,13 @@ impl FieldsDict {
 
         let mut first_type: Option<(&TypeRepr, String)> = None;
 
-        for struct_name in structs {
+        // struct 名順に見る。一致の判定は文字列表現で行うが、返すのは最初に見た
+        // struct の TypeRepr なので、HashSet の反復順のままだと (文字列表現が
+        // 同じで構造が違う場合に) 返す値が実行ごとに変わり得る。
+        let mut structs: Vec<InternedStr> = structs.iter().copied().collect();
+        structs.sort_by(|a, b| interner.get(*a).cmp(interner.get(*b)));
+
+        for struct_name in &structs {
             if let Some(ft) = self.field_types.get(&(*struct_name, field_name)) {
                 let type_str = ft.type_repr.to_rust_string(interner);
                 match &first_type {
@@ -1156,5 +1167,34 @@ mod tests {
     #[test]
     fn test_fields_dict() {
         // 基本的なテストは実際のパース結果で行う
+    }
+
+    /// 1 つの struct に typedef が複数あるとき、`get_typedef_for_struct` は
+    /// 最初に intern された名前を返す。HashMap の反復順に依らないことを、
+    /// 辞書を作り直しながら確かめる。
+    #[test]
+    fn test_get_typedef_for_struct_picks_first_interned() {
+        let mut interner = StringInterner::new();
+        let tag = interner.intern("regnode");
+        let other_tag = interner.intern("sv");
+        let typedefs: Vec<InternedStr> = ["regnode_t", "tregnode_END", "tregnode_BOL", "aaa_alias",
+                                          "tregnode_EOL", "zzz_alias", "tregnode_ANY", "tregnode_NOTHING"]
+            .iter()
+            .map(|name| interner.intern(name))
+            .collect();
+        let sv_typedef = interner.intern("SV");
+
+        for _ in 0..32 {
+            let mut dict = FieldsDict::new();
+            // 登録順も毎回変えない (揺れるのは HashMap の反復順だけ)
+            for &td in typedefs.iter().rev() {
+                dict.typedef_to_struct.insert(td, tag);
+            }
+            dict.typedef_to_struct.insert(sv_typedef, other_tag);
+
+            assert_eq!(dict.get_typedef_for_struct(tag), Some(typedefs[0]));
+            assert_eq!(dict.get_typedef_for_struct(other_tag), Some(sv_typedef));
+            assert_eq!(dict.get_typedef_for_struct(sv_typedef), None);
+        }
     }
 }

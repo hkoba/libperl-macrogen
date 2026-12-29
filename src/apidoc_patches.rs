@@ -103,6 +103,16 @@ pub(crate) fn cargo_warning(msg: &str) {
     eprintln!("{}", msg);
 }
 
+/// HashMap を key の文字列順で回す。
+///
+/// patch の適用結果は順序に依らないが、警告 (`cargo_warning` は stdout にも
+/// 出す) の並びを実行ごとに変えないために使う。
+fn sorted_entries<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+    let mut entries: Vec<(&String, &V)> = map.iter().collect();
+    entries.sort_unstable_by_key(|(name, _)| *name);
+    entries
+}
+
 /// Patch ファイル全体
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApidocPatchFile {
@@ -499,7 +509,7 @@ impl ApidocPatchSet {
 
         // add_decl は override 系より先に適用する
         // (注入した宣言に return/arg override を重ねられる順序)
-        for (name, patch) in &self.add_decls {
+        for (name, patch) in sorted_entries(&self.add_decls) {
             if dict.get(name).is_none() {
                 dict.insert(name.clone(), patch.entry.clone());
                 applied.push(name.clone());
@@ -519,7 +529,7 @@ impl ApidocPatchSet {
             }
         }
 
-        for (name, (new_ty, _reason)) in &self.return_overrides {
+        for (name, (new_ty, _reason)) in sorted_entries(&self.return_overrides) {
             if let Some(entry) = dict.get_mut(name) {
                 let old = entry.return_type.clone();
                 entry.return_type = Some(new_ty.clone());
@@ -542,7 +552,7 @@ impl ApidocPatchSet {
                 ));
             }
         }
-        for (name, list) in &self.arg_overrides {
+        for (name, list) in sorted_entries(&self.arg_overrides) {
             if let Some(entry) = dict.get_mut(name) {
                 for (idx, new_ty, _reason) in list {
                     if let Some(arg) = entry.args.get_mut(*idx) {

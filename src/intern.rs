@@ -5,6 +5,11 @@ use std::collections::HashMap;
 /// Ord は intern 順 (= 入力の出現順) による決定的な全順序。HashSet/HashMap
 /// 由来の非決定順序を排除するためのソートキーに使う (推論の確定順が揺れると
 /// 型伝播キャッシュ経由で生成コードまで run ごとに揺れる)。
+///
+/// **この性質を保つための規則**: HashMap / HashSet を反復しながら `intern()`
+/// しない。反復順はプロセスごとに変わるので、そこで初めて intern される名前の
+/// ID が実行ごとに入れ替わる。名前の文字列順に並べてから intern すること
+/// (bindings.rs の名前、predefined マクロ、apidoc の名前など)。
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct InternedStr(u32);
 

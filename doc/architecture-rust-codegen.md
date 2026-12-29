@@ -577,6 +577,74 @@ pub unsafe fn SvPVX(sv: *mut SV) -> *mut c_char {
 // pub unsafe fn SOME_MACRO(x: *mut SV) -> c_int { ... }
 ```
 
+## 出力の決定性
+
+同じ入力からは、常にバイト単位で同じ出力を生成する。`HashMap` / `HashSet` の
+反復順はプロセス毎に変わるので、**反復順を結果に届かせない**。この規則は
+Phase 3 だけでなく、Phase 1 / Phase 2 にも掛かる (生成物はそれらの結果から
+作られる)。
+
+反復順が結果に届く形は 3 つある。どれも、名前の文字列順に並べてから処理する
+ことで避ける。
+
+1. **列挙した順に出力する / 先勝ち・後勝ちで 1 つ選ぶ**
+2. **反復の中で状態を変える** (展開禁止集合への記録、キャッシュへの書き込み)。
+   後の要素の処理が、先の要素の残した状態を読む
+3. **反復の中で `intern()` する**。`InternedStr` の大小は intern 順で、
+   ソートキーとして使われている (`src/intern.rs`)。反復順で intern すると、
+   そのソート結果まで実行ごとに変わる
+
+| Phase | 箇所 | 順序の決め方 |
+|---|---|---|
+| 1 | predefined マクロの `#define` 順 (`PreprocessConfig::to_pp_config`) | 名前順 |
+| 1 | 関数マクロの実引数の事前展開 (`prescan_args`) | 仮引数の宣言順 |
+| 2 | bindings.rs の名前の intern (`RustDeclDict::intern_names` ほか) | 名前順 |
+| 2 | マクロ本体の解析順 (`analyze_all_macros` の Step 1) | マクロ名順 |
+| 2 | 型推論の確定順 (`get_inference_candidates`) | 使用マクロ数 → intern 順 |
+| 2 | 戻り値型・const・bool の伝播順 (`topological_sort_for_resolve`) | 依存順。同順位と循環の残りは名前順 |
+| 2 | struct の typedef 名の逆引き (`get_typedef_for_struct`) | 最初に intern された名前 |
+| 2 | フィールドの一致型 (`compute_consistent_type`) | struct 名順で最初の struct の型 |
+| 2 | 共通フィールドマクロの登録 (`build_common_macro_fields`) | マクロ名順の後勝ち |
+| 3 | マクロの生成順 (`topological_sort_macros`) | 依存順。同順位は名前順 |
+| 3 | inline 関数の生成順 | 名前順 |
+| 3 | 自動生成 struct / typedef alias | 名前順 |
+| 3 | `[CASCADE_UNAVAILABLE]` 等の依存先リスト、`use libc::{...}` | 名前順 |
+| 3 | フィールド名だけの逆引き表 (`with_fields_dict`) | struct 名順の先勝ち |
+| 3 | bitfield setter の引数型 (struct 不明時) | struct 名順で先頭の getter の型 |
+| 3 | 型パラメータ名の置換 (`substitute_type_params`) | パラメータ名順 |
+
+対象外 (順序は不定のまま): `--debug-type-inference` などのデバッグ出力、
+`--apidoc-to-json` の key 順。
+
+### フィールド名だけの逆引き表
+
+Member 式の型は、まず base 式の型から struct を特定して `FieldsDict` で引く。
+特定できないときだけ、フィールド名 → 型の逆引き表 (`field_type_map`) を使う。
+表は 2 段階で作る。
+
+1. bindings.rs から (`build_field_type_map`): その名前を持つ全 struct で型が
+   一致するときだけ登録する。
+2. `FieldsDict` から (`with_fields_dict`): まだ無い名前を、struct 名順の先勝ちで
+   埋める。
+
+2. は推測であり、候補の型が割れている名前では外れ得る (例: 無名 struct の
+`lazysv.end` に、無関係な struct の整数型が当たる)。経緯と今後の課題は
+[doc/plan/macrogen-performance-plan.md](plan/macrogen-performance-plan.md) の
+Step 0 と §9。
+
+### 検査
+
+- `scripts/multi-perl-smoke.pl` の `deterministic` が、同じ入力から再生成して
+  バイト一致を確認する (→ [multi-perl-testing.md](multi-perl-testing.md))。
+  揺れは確率的にしか現れないので、これは安全網であって証明ではない。
+- 個別の箇所は単体テストで押さえる。テストは対象を作り直しながら繰り返し
+  実行し、`HashMap` の反復順が変わっても結果が同じであることを確かめる
+  (`test_macro_arg_prescan_order_is_deterministic`、
+  `test_topological_sort_for_resolve_is_name_ordered`、
+  `test_get_typedef_for_struct_picks_first_interned`、
+  `test_intern_names_is_name_ordered`、
+  `test_to_pp_config_orders_predefined_by_name`)。
+
 ## ヘルパー関数
 
 モジュールレベルで定義される共通ヘルパー:

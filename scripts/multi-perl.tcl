@@ -23,6 +23,7 @@
 #   --shell-on-fail   検査失敗時にコンテナ内対話 shell へ (生成物は /out に)
 #   --baseline        期待値 seed 採取モード (harness の --baseline)
 #   --strict          XFAIL/XPASS も失敗扱い (harness の --strict)
+#   --rerun N         決定性検査の再生成回数 (harness の --rerun。既定は harness 側の 1)
 #   --pull            イメージを強制 pull
 #   --image-tag TAG   タグ解決を上書き (例: 5.20-threaded-buster)
 #   --clean           tmp/multi-perl の使用量を表示して削除確認
@@ -52,7 +53,7 @@ cd $repoDir
 
 array set opt {
     dryrun 0 both 0 all 0 force-yes 0 out {} shell 0 shell-on-fail 0
-    baseline 0 strict 0 pull 0 image-tag {} clean 0
+    baseline 0 strict 0 pull 0 image-tag {} clean 0 rerun {}
     downstream 0 downstream-test 0 libperl-rs {} branch 12-macrogen-2
     use-archive auto
 }
@@ -74,7 +75,7 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
         --downstream - --downstream-test {
             set opt([string range $a 2 end]) 1
         }
-        --out - --image-tag - --libperl-rs - --branch {
+        --out - --image-tag - --libperl-rs - --branch - --rerun {
             incr i
             if {$i >= [llength $argv]} { puts stderr "$a needs a value"; exit 2 }
             set opt([string range $a 2 end]) [lindex $argv $i]
@@ -307,6 +308,7 @@ proc runLegSmoke {leg image} {
         -e MP_SHELL_ON_FAIL=$opt(shell-on-fail) \
         -e MP_BASELINE=$opt(baseline) \
         -e MP_STRICT=$opt(strict) \
+        -e MP_RERUN=$opt(rerun) \
         $image bash /app/scripts/multi-perl-inner.sh $subcmd
     if {[llength $passthru]} { lappend cmd {*}$passthru }
     runCmd {*}$cmd

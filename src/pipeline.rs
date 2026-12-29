@@ -166,11 +166,16 @@ impl PreprocessConfig {
 
     /// PPConfig に変換
     pub(crate) fn to_pp_config(&self) -> PPConfig {
+        // `defines` は HashMap なので名前順に並べる。predefined マクロはこの順に
+        // `#define` されるので、反復順のままだと名前の intern 順と `<cmdline>` の
+        // 行番号が実行ごとに変わる。
+        let mut predefined: Vec<(String, Option<String>)> = self.defines.iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        predefined.sort();
         PPConfig {
             include_paths: self.include_paths.clone(),
-            predefined: self.defines.iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            predefined,
             debug_pp: self.debug_pp,
             target_dir: self.target_dir.clone(),
             emit_markers: self.emit_markers,
@@ -881,6 +886,26 @@ mod tests {
         assert_eq!(pp_config.include_paths.len(), 1);
         assert_eq!(pp_config.predefined.len(), 1);
         assert!(pp_config.debug_pp);
+    }
+
+    /// predefined マクロは名前順に並ぶ (`defines` の HashMap 反復順に依らない)。
+    #[test]
+    fn test_to_pp_config_orders_predefined_by_name() {
+        let names = ["zeta", "alpha", "mid", "beta", "omega", "gamma", "delta", "kappa"];
+        let mut sorted = names;
+        sorted.sort_unstable();
+
+        for _ in 0..32 {
+            let mut config = PreprocessConfig::new("test.h");
+            for name in names {
+                config.defines.insert(name.to_string(), None);
+            }
+            let got: Vec<String> = config.to_pp_config().predefined
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(got, sorted);
+        }
     }
 
     #[test]

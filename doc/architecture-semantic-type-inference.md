@@ -517,6 +517,23 @@ variants。`Verbatim` は構造化を諦めるケースで `proc_macro2::TokenSt
 4. 残りの未確定マクロにも apidoc 情報を適用
 ```
 
+### 処理順序と決定性
+
+上の各段階は「先に処理したマクロの結果を、後のマクロが読む」形になっている
+(型キャッシュ、`macro_returns`、`callee_const_params`、`bool_return_set`)。
+処理順が実行ごとに変わると推論結果も変わり得るので、順序は入力だけで決まる
+ようにしてある。
+
+| 段階 | 順序 |
+|---|---|
+| マクロ情報の収集 (`build_macro_info`) | マクロ名順 |
+| 依存順での型推論 (`get_inference_candidates`) | 使用マクロ数 → intern 順 |
+| 戻り値型・const・bool の確定 (`topological_sort_for_resolve`) | 依存順。同順位と循環の残りは名前順 |
+
+`HashMap` / `HashSet` を反復しながら結果を作るとき、および反復しながら
+`intern()` するときの規則は
+[architecture-rust-codegen.md](architecture-rust-codegen.md) の「出力の決定性」。
+
 ### Phase 4: 関数可用性チェック (check_function_availability)
 
 ```

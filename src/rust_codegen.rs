@@ -1611,7 +1611,17 @@ impl<'a> RustCodegen<'a> {
         // フィールド型を field_type_map にマージし、Member 式の型推論で
         // 利用できるようにする。bindings.rs 側で既に登録されている
         // フィールドは優先する。
-        for (_name, def) in dict.iter_struct_defs() {
+        //
+        // 同名フィールドが複数の struct にあるときは「先に見た struct の型」が
+        // 残る (先勝ち)。`iter_struct_defs()` は HashMap の反復で順序が実行ごとに
+        // 変わるため、struct 名の文字列順に並べてから回す。こうしないと
+        // 生成物が実行ごとに揺れる (例: `flags` が am_table の U8 になるか
+        // clone_params の UV になるか)。
+        // 経緯と「型が割れる名前は登録しない」案との比較は
+        // doc/plan/macrogen-performance-plan.md の Step 0。
+        let mut defs: Vec<_> = dict.iter_struct_defs().collect();
+        defs.sort_by(|a, b| self.interner.get(*a.0).cmp(self.interner.get(*b.0)));
+        for (_name, def) in defs {
             for m in &def.members {
                 let member_name = self.interner.get(m.name).to_string();
                 if self.field_type_map.contains_key(&member_name) {
@@ -3138,9 +3148,14 @@ impl<'a> RustCodegen<'a> {
         if self.current_type_param_map.is_empty() {
             return type_str.to_string();
         }
+        // 置換は逐次適用なので、置換後の generic 名が別のパラメータ名と一致すると
+        // 結果が適用順に依存する。HashMap の反復順に任せず、パラメータ名順に固定する。
+        let mut entries: Vec<(&str, &String)> = self.current_type_param_map.iter()
+            .map(|(param_name, generic_name)| (self.interner.get(*param_name), generic_name))
+            .collect();
+        entries.sort();
         let mut result = type_str.to_string();
-        for (param_name, generic_name) in &self.current_type_param_map {
-            let name_str = self.interner.get(*param_name);
+        for (name_str, generic_name) in entries {
             // 単語境界を考慮した置換（部分文字列一致を避ける）
             result = replace_word(&result, name_str, generic_name);
         }
@@ -4871,9 +4886,13 @@ impl<'a> RustCodegen<'a> {
                         // ケースに対応 (`set_op_moresib(bool)` 等の E0308)。
                         let arg_val = if let Some(dict) = self.rust_decl_dict {
                             // bitfield_method_types: (struct, method) → ret_ty
-                            // struct 名が不明なケースは任意の一致で決める
+                            // struct 名が不明なので、同名 getter を持つ struct のうち
+                            // 名前順で先頭のものの型で決める。HashMap の反復順で
+                            // 選ぶと、struct 間で型が違う場合に生成物が実行ごとに
+                            // 揺れる。
                             let ret_ty = dict.bitfield_method_types.iter()
-                                .find(|((_, m), _)| m == &method_name)
+                                .filter(|((_, m), _)| m == &method_name)
+                                .min_by(|a, b| a.0.cmp(b.0))
                                 .map(|(_, ty)| ty.clone());
                             if let Some(ty) = ret_ty {
                                 cast_syn_expr(r, &ty)

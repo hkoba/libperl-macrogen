@@ -2,7 +2,8 @@
 
 - 作成: 2026-12-29
 - 対象: libperl-macrogen 0.1.16 (`7e9a1f6`)
-- 状態: **Step 0 に着手**（2026-12-29）。判断 1 は (a) に決定。判断 2〜4 は
+- 状態: **Step 0 を実装済み**（2026-12-29、ブランチ `perf-step0-determinism`。
+  結果は §4 Step 0 の「実施結果」）。判断 1 は (a) に決定。判断 2〜4 は
   未決で、Step 1 と Step 4 はその承認を得てから着手する
   （Signature Approval Rule）。
 
@@ -217,6 +218,10 @@ struct の `flags` の型で埋まる。`FieldsDict` で `flags` を持つ struc
 subcoffset sublen suboffset sv_any val`）。`flags` 以外は現状の入力では
 出力に現れていないだけで、同じ仕組みで揺れ得る。
 
+同じ種類の問題（`HashMap` の反復順が結果に届く）は、Step 0 の点検で
+Phase 1 / Phase 2 にも見つかった。いずれも今の入力では生成物に出ていない。
+一覧は §4 Step 0 の「実施結果」。
+
 ### 3.7 副次的な発見
 
 - `precompute_macro_generability` の判定は `codegen_errors` を見ていない。
@@ -245,6 +250,21 @@ subcoffset sublen suboffset sv_any val`）。`flags` 以外は現状の入力で
   （＝現状の出力には影響していない）。高速化とは別件として issue にする。
   Step 5 の進め方には関係する（後述）。
 
+  0.1.16 までは、関数マクロの実引数を `HashMap` の反復順で事前展開していた
+  ので、この蓄積と組み合わさって **展開結果が実行ごとに変わる** 入力があった
+  （Step 0 で順序を固定した。gcc との不一致は残る）。
+
+  ```c
+  #define foo bar
+  #define bar (foo + 1)
+  #define M(a, b) a, b
+  int v[] = { M(bar, foo) };
+  /* gcc:          (bar + 1), (foo + 1)
+     0.1.16:       (bar + 1), bar          … 30 回中 17 回
+                   (foo + 1), (foo + 1)    … 30 回中 13 回
+     Step 0 以後:  (bar + 1), bar          … 常に */
+  ```
+
 ## 4. ステップ
 
 Step 0〜4 が本体で、試作で効果と安全性を確認済み。Step 5〜6 は残りの
@@ -263,6 +283,60 @@ Step 0〜4 が本体で、試作で効果と安全性を確認済み。Step 5〜
 4. この状態で全 leg の基準出力を採る:
    `scripts/multi-perl.tcl --all` の `tmp/multi-perl/out/<leg>/macro_bindings.rs`
    を退避し、以後のステップの比較対象にする。
+
+#### 実施結果（2026-12-29）
+
+判断 1 は (a)。`with_fields_dict` を struct 名順にしたうえで、全ソースを
+点検した（Phase 3 は直接、Phase 1 / Phase 2 は 3 つに分けて全ファイル）。
+反復順が結果に届く箇所は下表のとおりで、すべて順序を固定した。**今の入力で
+生成物に出ていたのは 1 行目だけ**で、他は条件が揃ったときにだけ表面化する。
+
+| Phase | 箇所 | 反復順で決まっていたもの | 固定後の順序 |
+|---|---|---|---|
+| 3 | `with_fields_dict` | 型が割れるフィールド名の型（§3.6） | struct 名順の先勝ち |
+| 3 | bitfield setter の引数型（struct 不明時） | 同名 getter が複数あるときの型 | struct 名順で先頭 |
+| 3 | `substitute_type_params` | 型パラメータ名の置換を当てる順 | パラメータ名順 |
+| 1 | `prescan_args` | 実引数を事前展開する順（§3.7 の例） | 仮引数の宣言順 |
+| 1 | predefined マクロ（`to_pp_config`） | `#define` する順 = 名前の intern 順 | 名前順 |
+| 2 | bindings.rs / apidoc の名前の intern（6 か所） | `InternedStr` の大小 → 型推論の確定順 | 名前順に intern |
+| 2 | `analyze_all_macros` の Step 1 | マクロ本体を解析する順 | マクロ名順 |
+| 2 | `topological_sort_for_resolve` | 同順位と循環の残りの順 → 戻り値型・const・bool の伝播 | 名前順 |
+| 2 | `get_typedef_for_struct` | typedef が複数ある struct の代表名 | 最初に intern された名前 |
+| 2 | `compute_consistent_type` | 返す `TypeRepr` の出どころ | struct 名順で最初 |
+| 2 | 共通フィールドマクロの登録 | 同じフィールドを持つマクロの後勝ち | マクロ名順 |
+
+どれも「現行コードが出し得る結果の 1 つに固定する」変更で、新しい挙動は
+足していない。生成物に関係しない範囲では、次の 2 つも直した。
+
+- 警告の並び（apidoc パッチの MISS、pair-return の一覧）を名前順にした。
+  `cargo_warning` は stdout にも出すので、`-o` 無しの CLI では生成物の前に
+  混ざる。
+- predefined マクロの `#define` が失敗したとき、残りを黙って捨てていた。
+  打ち切る挙動はそのままで、`[predefined]` の警告を stderr に出すようにした
+  （ホストでは発生しない）。
+
+検証（ホストの perl 5.42.3 threaded）:
+
+- 10 回生成して出力は 1 種類。修正前の多数派とバイト一致した。stderr も
+  10 回とも一致した。
+- intern 順（ID の割り当て）を指紋にして比べると、修正前は 6 回の実行で
+  6 通り、修正後は 6 回とも同じだった（一時的な計測コードで確認）。
+- `cargo test` は全件成功（golden 回帰を含む）。追加した回帰テスト 5 本は、
+  対応する修正を外すと失敗する。
+- スモーク検査に `deterministic` を追加した（同じ入力から再生成してバイト
+  比較。回数は `--rerun N`）。修正前のバイナリでは FAIL し、修正後は PASS。
+- 統合テスト相当（隔離した複製でのクリーンビルド、`-D warnings`）は成功。
+  `macro_bindings.rs` は、`with_fields_dict` だけを直した時点とバイト一致した
+  （= 追加の修正は生成物を変えていない）。
+
+ホストでは、`topological_sort_for_resolve` の対象は 3,535 マクロで、循環の
+残りは 0 個だった。
+
+直していないもの:
+
+- `--apidoc-to-json` の key 順と、デバッグ出力の行順（§9）。
+- 相互再帰するマクロの展開結果が gcc と違う件（§3.7）。順序を固定したので
+  結果は毎回同じになったが、不一致そのものは残っている。
 
 #### 2 つの直し方（§7 判断 1）
 
@@ -464,6 +538,7 @@ Step 3 までで実行時間の 4 割がプリプロセスになる。着手時�
 2. ホスト perl での生成物が Step 0 の基準とバイト一致し、10 回実行して
    md5 が 1 種類であること
 3. `perl scripts/multi-perl-smoke.pl --require 5.42-threaded`
+   （`deterministic` が再生成してバイト比較する。回数は `--rerun N`）
 
 各ステップの完了時に:
 
@@ -550,6 +625,16 @@ libperl-sys のコンパイル 4.0 秒。
    1. が進めば表に頼る場面が減るので、その後で要否を見直す。
 3. `precompute_macro_generability` が `codegen_errors` を見ていない（§3.7）。
 4. 相互再帰するマクロの展開結果が gcc と違う（§3.7）。
+5. `--apidoc-to-json` の出力は key の順序が実行ごとに変わる
+   （`ApidocDict.entries` は `HashMap` で、serde が反復順のまま書く）。
+   `apidoc/*.json` を作り直すと全体が差分になる。読む側は順序に依らないので
+   生成物には影響しない。key 順で書くようにすれば解消するが、既存ファイルの
+   並びが 1 度だけ全部変わる。
+6. デバッグ出力（`--debug-type-inference` や推論結果のダンプ）は、行の順序と
+   `ExprId` の並びが `HashMap` の反復順のまま。
+7. 実引数の事前展開は、使われない引数や `#` / `##` にしか使われない引数も
+   展開している。TinyCC は最初の使用時にだけ展開する。Step 5 で
+   プリプロセッサに手を入れるときに合わせて検討する。
 
 ## 付録 A: 計測手順
 

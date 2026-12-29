@@ -10,7 +10,7 @@
 # 使い方:
 #   perl scripts/multi-perl-smoke.pl --require 5.42-threaded \
 #       [--out DIR] [--expect DIR] [--macrogen PATH] [--baseline] [--strict] \
-#       [-- <macrogen への追加引数>...]
+#       [--rerun N] [-- <macrogen への追加引数>...]
 #
 # 検査結果: PASS / FAIL / XFAIL (known_failures 登録済みの失敗) /
 # XPASS (登録済みなのに成功 = 期待値を引き締めよ) / WARN / INFO。
@@ -33,7 +33,7 @@ my $repo_root = abs_path(File::Spec->catdir(dirname(abs_path($0)), File::Spec->u
 
 my %opt = (expect => File::Spec->catdir($repo_root, 'scripts', 'multi-perl-expect'));
 GetOptions(\%opt, 'require=s', 'out=s', 'expect=s', 'macrogen=s',
-           'baseline!', 'strict!', 'help!')
+           'baseline!', 'strict!', 'rerun=i', 'help!')
     or die "usage error (try --help)\n";
 if ($opt{help}) {
     print <<"END";
@@ -47,6 +47,7 @@ usage: perl $0 --require VERSION[-MODE] [options]
                   (既定: \$CARGO_TARGET_DIR//target /debug/libperl-macrogen)
   --baseline      known_failures JSON 断片を出力して exit 0 (期待値の seed 用)
   --strict        XFAIL/XPASS も FAIL 扱い
+  --rerun N       決定性検査で同じ入力から再生成する回数 (既定: 1、0 で省略)
   -- ARGS...      残りは macrogen にそのまま渡す (例: -- -I /extra/include)
 END
     exit 0;
@@ -233,14 +234,15 @@ spew($require_file, join("\n",
 
 my $bindings_out = File::Spec->catfile($out_dir, 'macro_bindings.rs');
 my $stderr_log   = File::Spec->catfile($out_dir, 'macrogen.stderr.log');
-my $status = run_cmd(
-    [$macrogen, 'samples/xs-wrapper.h', '--auto', '--gen-rust',
-     '--bindings', 'samples/bindings.rs',
-     '--require-codegen-list', $require_file,
-     '-o', $bindings_out,
-     @macrogen_extra_args],
-    stderr => $stderr_log,
-);
+sub macrogen_cmd {
+    my ($out) = @_;
+    return [$macrogen, 'samples/xs-wrapper.h', '--auto', '--gen-rust',
+            '--bindings', 'samples/bindings.rs',
+            '--require-codegen-list', $require_file,
+            '-o', $out,
+            @macrogen_extra_args];
+}
+my $status = run_cmd(macrogen_cmd($bindings_out), stderr => $stderr_log);
 my $exit_code = ($status >> 8);
 my $stderr_text = -f $stderr_log ? slurp($stderr_log) : '';
 
@@ -262,6 +264,35 @@ record_checked('exit-status',
     "macrogen ok, output " . (-s $bindings_out || 0) . " bytes");
 
 my $generated = -f $bindings_out ? slurp($bindings_out) : '';
+
+# ── assertion: deterministic ────────────────────────────────
+# 同じ入力からもう一度生成し、出力がバイト一致することを確認する。
+# HashMap の反復順 (プロセス毎に変わる) が生成物に漏れる退行の検出用。
+# 揺れは確率的に現れるので 1 回の再生成では見逃し得る。調査時は --rerun N で
+# 回数を増やす。食い違った出力は macro_bindings.rerun.rs に残す
+my $reruns = $opt{rerun} // 1;
+if ($reruns <= 0) {
+    record('deterministic', 'INFO', 'skipped (--rerun 0)');
+} elsif (!-s $bindings_out) {
+    record('deterministic', 'WARN', 'no output from the first run — skipped');
+} else {
+    my $rerun_out = File::Spec->catfile($out_dir, 'macro_bindings.rerun.rs');
+    my $rerun_log = File::Spec->catfile($out_dir, 'macrogen.rerun.stderr.log');
+    my $differs = 0;
+    for my $i (1 .. $reruns) {
+        run_cmd(macrogen_cmd($rerun_out), stderr => $rerun_log);
+        my $again = -f $rerun_out ? slurp($rerun_out) : '';
+        if ($again ne $generated) {
+            $differs = $i;
+            last;
+        }
+    }
+    unlink $rerun_out, $rerun_log unless $differs;
+    record_checked('deterministic', !$differs,
+        "rerun #$differs differs from the first run"
+            . " (diff macro_bindings.rs macro_bindings.rerun.rs)",
+        "$reruns rerun(s) byte-identical");
+}
 
 # ── assertion: perl-mode ────────────────────────────────────
 my ($reported_mode) = $stderr_text =~ /^\[perl-mode\] (Threaded|NonThreaded)$/m;
