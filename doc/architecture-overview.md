@@ -180,8 +180,8 @@ MacroInferContext                    InlineFnDict
 │                                    └─ consistent_type_cache
 
                                      FieldTypeMap (フィールド名 → 型の逆引き表)
-                                     ├─ bindings のみの層
-                                     └─ マージ済みの層 (+ FieldsDict)
+                                     ├─ bindings.rs 由来 (型が一致する名前だけ)
+                                     └─ FieldsDict 由来 (上に無い名前を足す)
 
 CodegenDriver
 ├─ bindings_info: BindingsInfo       KnownSymbols

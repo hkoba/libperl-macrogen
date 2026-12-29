@@ -20,56 +20,48 @@ use crate::intern::StringInterner;
 use crate::rust_decl::RustDeclDict;
 use crate::unified_type::UnifiedType;
 
-/// フィールド名 → 型の逆引き表。2 層を持つ。
+/// フィールド名 → 型の逆引き表。
 ///
-/// - **bindings のみ**: bindings.rs の struct フィールドと bitfield getter。
-///   その名前を持つ全 struct で型が一致するものだけを登録する
-///   (型が割れる名前は引けない)。
-/// - **マージ済み**: 上の層に、`FieldsDict` の struct メンバー (C ヘッダ由来。
-///   bindings.rs に無い `body_details` などを含む) を足したもの。
-///   bindings 側に既にある名前は bindings を優先し、無い名前は
-///   **struct 名の文字列順で最初に見つかった型**を採る (先勝ち)。
+/// 次の 2 つを、この優先順でまとめたもの。
 ///
-/// どちらの層を引くかは `RustCodegen` 側が決める
-/// (`RustCodegen::with_fields_dict` を呼ぶと「マージ済み」になる)。
+/// 1. bindings.rs の struct フィールドと bitfield getter。その名前を持つ
+///    全 struct で型が一致するものだけを登録する (型が割れる名前は入らない)。
+/// 2. `FieldsDict` の struct メンバー (C ヘッダ由来。bindings.rs に無い
+///    `body_details` などを含む)。1. に無い名前だけを足す。同名フィールドが
+///    複数の struct にあるときは、**struct 名の文字列順で最初に見つかった型**を
+///    採る (先勝ち)。
 #[derive(Debug)]
 pub struct FieldTypeMap {
-    bindings_only: HashMap<String, UnifiedType>,
-    merged: HashMap<String, UnifiedType>,
+    map: HashMap<String, UnifiedType>,
 }
 
 impl FieldTypeMap {
-    /// 両方の層を 1 回で組み立てる。
+    /// 表を組み立てる。
     ///
-    /// `rust_decl_dict` が `None` (bindings.rs 無し) なら「bindings のみ」の層は
-    /// 空になる。
+    /// `rust_decl_dict` が `None` (bindings.rs 無し) なら、`FieldsDict` の
+    /// struct メンバーだけの表になる。
     pub fn build(
         rust_decl_dict: Option<&RustDeclDict>,
         fields_dict: &FieldsDict,
         interner: &StringInterner,
     ) -> Self {
-        let bindings_only = build_bindings_layer(rust_decl_dict);
-        let merged = merge_fields_dict(&bindings_only, fields_dict, interner);
-        Self { bindings_only, merged }
+        let mut map = collect_from_bindings(rust_decl_dict);
+        merge_fields_dict(&mut map, fields_dict, interner);
+        Self { map }
     }
 
-    /// 「bindings のみ」の層を引く。
-    pub(crate) fn get_bindings_only(&self, field_name: &str) -> Option<&UnifiedType> {
-        self.bindings_only.get(field_name)
-    }
-
-    /// 「マージ済み」の層を引く。
-    pub(crate) fn get_merged(&self, field_name: &str) -> Option<&UnifiedType> {
-        self.merged.get(field_name)
+    /// フィールド名から型を引く。
+    pub(crate) fn get(&self, field_name: &str) -> Option<&UnifiedType> {
+        self.map.get(field_name)
     }
 }
 
-/// bindings.rs 由来の層を組み立てる。
+/// bindings.rs 由来の分を集める。
 ///
 /// 全 struct で同名フィールドの型が一致する場合のみ登録する。1 度でも型が
 /// 割れた名前は `conflicts` に入り、以後は登録されない。したがって結果は
 /// `dict.structs` (HashMap) の反復順に依らない。
-fn build_bindings_layer(dict: Option<&RustDeclDict>) -> HashMap<String, UnifiedType> {
+fn collect_from_bindings(dict: Option<&RustDeclDict>) -> HashMap<String, UnifiedType> {
     let mut map: HashMap<String, UnifiedType> = HashMap::new();
     let mut conflicts: HashSet<String> = HashSet::new();
     if let Some(dict) = dict {
@@ -116,7 +108,7 @@ fn build_bindings_layer(dict: Option<&RustDeclDict>) -> HashMap<String, UnifiedT
     map
 }
 
-/// 「bindings のみ」の層に `FieldsDict` の struct メンバーを足した層を作る。
+/// bindings.rs 由来の表に、`FieldsDict` の struct メンバーを足す。
 ///
 /// bindings.rs に無い自動生成 struct (`body_details` 等) のフィールド型を、
 /// Member 式の型推論で使えるようにするためのもの。bindings 側で既に登録
@@ -129,17 +121,16 @@ fn build_bindings_layer(dict: Option<&RustDeclDict>) -> HashMap<String, UnifiedT
 /// 経緯と「型が割れる名前は登録しない」案との比較は
 /// doc/plan/macrogen-performance-plan.md の Step 0。
 fn merge_fields_dict(
-    bindings_only: &HashMap<String, UnifiedType>,
+    map: &mut HashMap<String, UnifiedType>,
     fields_dict: &FieldsDict,
     interner: &StringInterner,
-) -> HashMap<String, UnifiedType> {
-    let mut merged = bindings_only.clone();
+) {
     let mut defs: Vec<_> = fields_dict.iter_struct_defs().collect();
     defs.sort_by(|a, b| interner.get(*a.0).cmp(interner.get(*b.0)));
     for (_name, def) in defs {
         for m in &def.members {
             let member_name = interner.get(m.name);
-            if merged.contains_key(member_name) {
+            if map.contains_key(member_name) {
                 continue;
             }
             // 既存の負債: TypeRepr → Rust 型文字列 → UnifiedType の往復。
@@ -147,10 +138,9 @@ fn merge_fields_dict(
             // 文字列を経由している (CLAUDE.md「型の検査・操作は構造ベースで」)。
             // ここは生成物を変えない移設なので、往復ごと持ってきている。
             let rust_ty = m.type_repr.to_rust_string(interner);
-            merged.insert(member_name.to_string(), UnifiedType::from_rust_str(&rust_ty));
+            map.insert(member_name.to_string(), UnifiedType::from_rust_str(&rust_ty));
         }
     }
-    merged
 }
 
 #[cfg(test)]
@@ -210,10 +200,10 @@ mod tests {
         UnifiedType::from_rust_str(s)
     }
 
-    /// bindings の層: 全 struct で型が一致する名前だけが残る。
+    /// bindings 由来の分: 全 struct で型が一致する名前だけが残る。
     /// 3 つ目の struct が最初の型と一致していても、1 度割れた名前は戻らない。
     #[test]
-    fn bindings_layer_drops_names_whose_types_disagree() {
+    fn bindings_names_whose_types_disagree_are_dropped() {
         let structs = [
             rust_struct("a", &[("same", "U32"), ("split", "U8"), ("only_a", "*mut SV")]),
             rust_struct("b", &[("same", "U32"), ("split", "UV")]),
@@ -223,20 +213,16 @@ mod tests {
         for _ in 0..32 {
             let dict = decl_dict(&structs);
             let map = FieldTypeMap::build(Some(&dict), &FieldsDict::new(), &StringInterner::new());
-            assert_eq!(map.get_bindings_only("same"), Some(&ty("U32")));
-            assert_eq!(map.get_bindings_only("only_a"), Some(&ty("*mut SV")));
-            assert_eq!(map.get_bindings_only("split"), None);
-            assert_eq!(map.get_bindings_only("no_such_field"), None);
-            // FieldsDict が空なら 2 つの層は同じ
-            assert_eq!(map.get_merged("same"), Some(&ty("U32")));
-            assert_eq!(map.get_merged("only_a"), Some(&ty("*mut SV")));
-            assert_eq!(map.get_merged("split"), None);
+            assert_eq!(map.get("same"), Some(&ty("U32")));
+            assert_eq!(map.get("only_a"), Some(&ty("*mut SV")));
+            assert_eq!(map.get("split"), None);
+            assert_eq!(map.get("no_such_field"), None);
         }
     }
 
     /// bitfield getter はフィールドと同じ扱いで登録され、型が割れれば外れる。
     #[test]
-    fn bindings_layer_includes_bitfield_getters() {
+    fn bitfield_getters_are_treated_as_fields() {
         let mut dict = decl_dict(&[rust_struct("op", &[("op_flags", "U8"), ("op_next", "*mut OP")])]);
         let getters = [
             ("op", "op_type", "U16"),
@@ -252,29 +238,28 @@ mod tests {
                 .insert((st.to_string(), method.to_string()), ret.to_string());
         }
         let map = FieldTypeMap::build(Some(&dict), &FieldsDict::new(), &StringInterner::new());
-        assert_eq!(map.get_bindings_only("op_type"), Some(&ty("U16")));
-        assert_eq!(map.get_bindings_only("op_next"), Some(&ty("*mut OP")));
-        assert_eq!(map.get_bindings_only("op_flags"), None);
-        assert_eq!(map.get_bindings_only("op_private"), None);
+        assert_eq!(map.get("op_type"), Some(&ty("U16")));
+        assert_eq!(map.get("op_next"), Some(&ty("*mut OP")));
+        assert_eq!(map.get("op_flags"), None);
+        assert_eq!(map.get("op_private"), None);
     }
 
-    /// bindings.rs が無ければ「bindings のみ」の層は空で、マージ済みの層は
-    /// FieldsDict だけから決まる。
+    /// bindings.rs が無ければ、表は FieldsDict だけから決まる。
     #[test]
-    fn without_bindings_only_fields_dict_fills_the_merged_layer() {
+    fn without_bindings_only_fields_dict_fills_the_map() {
         let (fields_dict, pp) = fields_dict_from_c(
             "typedef unsigned char U8;\n\
              struct body { U8 type; };\n",
         );
         let map = FieldTypeMap::build(None, &fields_dict, pp.interner());
-        assert_eq!(map.get_bindings_only("type"), None);
-        assert_eq!(map.get_merged("type"), Some(&ty("U8")));
+        assert_eq!(map.get("type"), Some(&ty("U8")));
+        assert_eq!(map.get("no_such_field"), None);
     }
 
-    /// マージ済みの層: bindings に無い名前は struct 名順で最初の型 (先勝ち)、
-    /// bindings にある名前は bindings の型のまま。
+    /// FieldsDict から足す分: bindings に無い名前は struct 名順で最初の型
+    /// (先勝ち)、bindings にある名前は bindings の型のまま。
     #[test]
-    fn merged_layer_takes_first_struct_by_name_and_keeps_bindings() {
+    fn fields_dict_fills_missing_names_first_struct_by_name_wins() {
         // `flags` は struct 名順で先頭の am_table (U8) が勝つ。宣言順は逆にして、
         // 宣言順 (= intern 順) で決まっていないことも確かめる。
         let code = "typedef unsigned char U8;\n\
@@ -293,20 +278,21 @@ mod tests {
         for _ in 0..16 {
             let (fields_dict, pp) = fields_dict_from_c(code);
             let dict = decl_dict(&structs);
+
+            // FieldsDict を渡さなければ、bindings で割れた名前は引けない
+            let bindings_only = FieldTypeMap::build(Some(&dict), &FieldsDict::new(), pp.interner());
+            assert_eq!(bindings_only.get("both"), Some(&ty("*mut SV")));
+            assert_eq!(bindings_only.get("flags"), None);
+            assert_eq!(bindings_only.get("only_c"), None);
+
             let map = FieldTypeMap::build(Some(&dict), &fields_dict, pp.interner());
-
-            // bindings のみの層は FieldsDict の影響を受けない
-            assert_eq!(map.get_bindings_only("both"), Some(&ty("*mut SV")));
-            assert_eq!(map.get_bindings_only("flags"), None);
-            assert_eq!(map.get_bindings_only("only_c"), None);
-
             // bindings で割れて外れた名前は、FieldsDict の先頭 struct の型で埋まる
-            assert_eq!(map.get_merged("flags"), Some(&ty("U8")));
+            assert_eq!(map.get("flags"), Some(&ty("U8")));
             // bindings にある名前は上書きされない
-            assert_eq!(map.get_merged("both"), Some(&ty("*mut SV")));
+            assert_eq!(map.get("both"), Some(&ty("*mut SV")));
             // FieldsDict にしか無い名前
-            assert_eq!(map.get_merged("only_c"), Some(&ty("UV")));
-            assert_eq!(map.get_merged("no_such_field"), None);
+            assert_eq!(map.get("only_c"), Some(&ty("UV")));
+            assert_eq!(map.get("no_such_field"), None);
         }
     }
 }

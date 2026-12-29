@@ -660,21 +660,23 @@ Member 式の型は、まず base 式の型から struct を特定して `Fields
 
 表は Phase 2 の最後 (`run_inference_with_preprocessor`) で 1 度だけ組み立て、
 `InferResult::field_types` に載せる。Phase 3 は参照で引くだけで、作り直さない。
-表は 2 層ある。
+中身は次の 2 つを、この優先順でまとめたもの。
 
-1. **bindings のみ**: bindings.rs の struct フィールドと bitfield getter。
-   その名前を持つ全 struct で型が一致するときだけ登録する。
-2. **マージ済み**: 1. に `FieldsDict` の struct メンバーを足したもの。まだ無い
-   名前を、struct 名順の先勝ちで埋める。
-
-`RustCodegen` は既定で 1. を引き、`with_fields_dict()` を呼ぶと 2. を引く。
-`CodegenDriver` が作る `RustCodegen` はすべて `with_fields_dict()` を呼ぶので、
-2. を引く。
+1. **bindings.rs 由来**: struct フィールドと bitfield getter。その名前を持つ
+   全 struct で型が一致するときだけ登録する (型が割れる名前は入らない)。
+2. **`FieldsDict` 由来**: C ヘッダの struct メンバー (bindings.rs に無い
+   `body_details` などを含む)。1. に無い名前だけを、struct 名順の先勝ちで足す。
 
 2. で足す分は推測であり、候補の型が割れている名前では外れ得る (例: 無名 struct の
 `lazysv.end` に、無関係な struct の整数型が当たる)。経緯と今後の課題は
 [doc/plan/macrogen-performance-plan.md](plan/macrogen-performance-plan.md) の
 Step 0 と §9。
+
+0.1.16 までは 1. だけの表と 1. + 2. の表を使い分けていた
+(`precompute_macro_generability()` の試し生成は前者、出力用の生成は後者)。
+マクロを 1 度しか生成しなくなって前者の使い手が無くなったので、表は 1 つに
+した。`RustCodegen` は `with_fields_dict()` を呼ぶかどうかに関係なく、
+`new()` に渡された表を引く。
 
 ### 検査
 
@@ -688,7 +690,7 @@ Step 0 と §9。
   `test_get_typedef_for_struct_picks_first_interned`、
   `test_intern_names_is_name_ordered`、
   `test_to_pp_config_orders_predefined_by_name`、
-  `field_type_map` の `merged_layer_takes_first_struct_by_name_and_keeps_bindings`)。
+  `field_type_map` の `fields_dict_fills_missing_names_first_struct_by_name_wins`)。
 
 ## ヘルパー関数
 

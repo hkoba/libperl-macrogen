@@ -1440,8 +1440,6 @@ pub struct RustCodegen<'a> {
     fields_dict: Option<&'a crate::fields_dict::FieldsDict>,
     /// フィールド名 → 型の逆引き表（Phase 2 で構築済み。`field_type_by_name` で引く）
     field_types: &'a FieldTypeMap,
-    /// 逆引き表の「マージ済み」の層を引くか（`with_fields_dict` で true になる）
-    use_merged_field_types: bool,
     /// 括弧正規化の結果を覚える表（Driver が持つものを借りる。None なら毎回正規化する）
     paren_normalizer: Option<&'a ParenNormalizer>,
     /// AST ダンプ対象関数名（デバッグ用）
@@ -1537,7 +1535,6 @@ impl<'a> RustCodegen<'a> {
             inline_fn_dict,
             fields_dict: None,
             field_types,
-            use_merged_field_types: false,
             paren_normalizer: None,
             dump_ast_for: None,
             dump_types_for: None,
@@ -1573,13 +1570,15 @@ impl<'a> RustCodegen<'a> {
 
     /// FieldsDict への参照を設定
     ///
-    /// 併せて、フィールド名だけの逆引き表で引く層を「マージ済み」に切り替える
-    /// （bindings.rs に無い自動生成 struct (body_details 等) のフィールド型も
-    /// Member 式の型推論で使えるようになる）。呼ばなければ「bindings のみ」の
-    /// 層を引く。層の中身と作り方は `crate::field_type_map::FieldTypeMap`。
+    /// struct を特定できるメンバーアクセスの型と、flexible array member の
+    /// 判定をここから引く。
+    ///
+    /// フィールド名だけの逆引き表 (`FieldTypeMap`) は、これを呼ぶかどうかに
+    /// 関係なく `new()` に渡したものを引く（`FieldsDict` 由来の分は
+    /// `FieldTypeMap::build` の時点で入っている）。0.1.16 までは、これを
+    /// 呼ばない `RustCodegen` は bindings.rs 由来の名前しか引けなかった。
     pub fn with_fields_dict(mut self, dict: &'a crate::fields_dict::FieldsDict) -> Self {
         self.fields_dict = Some(dict);
-        self.use_merged_field_types = true;
         self
     }
 
@@ -1618,11 +1617,7 @@ impl<'a> RustCodegen<'a> {
 
     /// フィールド名だけから型を引く（struct を特定できないときのフォールバック）
     fn field_type_by_name(&self, field_name: &str) -> Option<&'a UnifiedType> {
-        if self.use_merged_field_types {
-            self.field_types.get_merged(field_name)
-        } else {
-            self.field_types.get_bindings_only(field_name)
-        }
+        self.field_types.get(field_name)
     }
 
     /// codegen で bool を返すと判定されたマクロか
