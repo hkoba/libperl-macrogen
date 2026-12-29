@@ -2870,6 +2870,11 @@ impl Preprocessor {
     ) -> Result<HashMap<InternedStr, Vec<Token>>, CompileError> {
         let mut prescanned = HashMap::new();
         for param in params {
+            // 仮引数名が重複する定義 (`#define F(a, a)`。C では不正だが、ここでは
+            // 弾いていない) でも、キーごとに 1 度だけ展開する。
+            if prescanned.contains_key(param) {
+                continue;
+            }
             if let Some(tokens) = args.get(param) {
                 // 引数トークンを展開（再帰的マクロ展開）
                 let expanded = self.expand_token_list(tokens)?;
