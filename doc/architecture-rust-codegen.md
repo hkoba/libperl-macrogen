@@ -34,6 +34,7 @@ codegen は `is_thx_dependent` 経路の挙動を切り替える。`CodegenDrive
 │  ・InlineFnDict (inline 関数辞書)                                   │
 │  ・EnumDict (enum バリアント辞書)                                   │
 │  ・RustDeclDict (bindings.rs 情報)                                  │
+│  ・FieldTypeMap (フィールド名から型を引く逆引き表)                  │
 └─────────────────────────────────────────────────────────────────────┘
                               │
                     ┌─────────┴─────────┐
@@ -97,6 +98,10 @@ pub struct BindingsInfo {
 }
 ```
 
+`CodegenDriver` が 1 つ持ち、`generate()` の冒頭で自動生成分（static 配列、
+自動生成 struct の bit-field アクセサ）を足す。`RustCodegen` には参照で貸す
+（関数ごとに clone しない）。
+
 ### 2. KnownSymbols - 既知シンボル集合
 
 **責務**: コード生成時に未解決シンボルを検出するための参照集合
@@ -130,6 +135,8 @@ pub struct CodegenDriver<'a, W: Write> {
     used_libc_fns: HashSet<String>,         // 使用された libc 関数名
     successfully_generated_inlines: HashSet<InternedStr>, // 正常生成 inline 関数
     generatable_macros: HashSet<InternedStr>, // 生成可能マクロ（inline→macro カスケード検出用）
+    precomputed_macro_code: HashMap<InternedStr, GeneratedCode>, // precompute が生成したマクロのコード
+    paren_normalizer: ParenNormalizer,      // 括弧正規化の結果を覚える表（全関数の生成で共有）
 }
 ```
 
@@ -140,7 +147,7 @@ pub struct CodegenDriver<'a, W: Write> {
 | `generate()` | 全体の生成エントリポイント |
 | `generate_use_statements()` | 動的 use libc 生成 |
 | `generate_enum_imports()` | enum インポートを出力 |
-| `precompute_macro_generability()` | マクロの生成可能性を trial codegen で事前計算 |
+| `precompute_macro_generability()` | マクロを生成し、生成できたものを記録（コードは `generate_macros()` が使う） |
 | `generate_inline_fns()` | inline 関数セクション（依存順、カスケード検出） |
 | `generate_macros()` | マクロセクション（クロスドメインカスケード検出） |
 | `get_macro_status()` | マクロの生成ステータスを判定 |
@@ -150,10 +157,10 @@ pub struct CodegenDriver<'a, W: Write> {
 ```
 generate()
     │
-    ├─ precompute_macro_generability()  // マクロの生成可能性を trial codegen で事前計算
+    ├─ precompute_macro_generability()  // マクロを生成し、生成できたものを記録
     │   └─ for each macro:
     │       ├─ cascade check + get_macro_status()
-    │       ├─ trial codegen (RustCodegen::generate_macro)
+    │       ├─ Success → RustCodegen::generate_macro() → precomputed_macro_code に保存
     │       └─ is_complete() && !has_unresolved_names() → generatable_macros に追加
     │
     ├─ generate_inline_fns()
@@ -180,7 +187,7 @@ generate()
     ├─ generate_macros() — クロスドメインカスケード検出
     │   └─ for each macro:
     │       ├─ get_macro_status() で分類
-    │       ├─ Success → RustCodegen::generate_macro()
+    │       ├─ Success → precomputed_macro_code から取り出す（無ければその場で生成）
     │       │   └─ 未解決シンボルあり → UNRESOLVED_NAMES としてコメントアウト
     │       │   └─ codegen エラーあり → CODEGEN_ERROR としてコメントアウト
     │       │   └─ 依存先 inline が失敗 → CASCADE_UNAVAILABLE
@@ -216,8 +223,8 @@ A も CASCADE_UNAVAILABLE として出力する。
 **Inline→Macro カスケード**: Pass 2 の不動点ループで検出。
 inline 関数が呼び出すマクロが `generatable_macros` に含まれない場合、
 その inline 関数も CASCADE_UNAVAILABLE として出力する。
-`generatable_macros` は `precompute_macro_generability()` で trial codegen
-により事前計算される。
+`generatable_macros` は `precompute_macro_generability()` がマクロを実際に
+生成して作る。
 
 **Macro→Inline クロスドメインカスケード**: `generate_macros()` 内で検出。
 マクロが `called_functions` で inline 関数を参照している場合、
@@ -226,23 +233,42 @@ inline 関数が呼び出すマクロが `generatable_macros` に含まれない
 
 #### precompute_macro_generability()
 
-inline 関数はマクロより**先**に生成されるため、マクロの codegen 結果を
-直接参照できない。この問題を解決するため、inline 関数生成**前**に
-マクロの codegen を trial 実行する:
+inline 関数はマクロより**先**に出力するが、inline→macro のカスケード検出には
+「呼び出し先のマクロが生成できるか」が要る。そこで inline 関数の生成**前**に
+マクロを生成しておく:
 
 ```rust
 fn precompute_macro_generability(&mut self, result: &InferResult, known_symbols: &KnownSymbols) {
-    // generate_macros() と同じロジック:
     // 1. 対象マクロを収集・依存順ソート
-    // 2. カスケードチェック（依存先がgeneratable かどうか）
+    // 2. カスケードチェック（依存先が generatable かどうか）
     // 3. get_macro_status() でステータス判定
-    // 4. Success → trial codegen → is_complete() && !has_unresolved_names()
-    //    → generatable_macros に追加
+    // 4. Success → generate_macro_code() で生成
+    //    → is_complete() && !has_unresolved_names() なら generatable_macros に追加
+    //    → 生成したコードは precomputed_macro_code に保存
 }
 ```
 
 これにより `SvIMMORTAL_INTERP`（codegen incomplete）→ `SvIMMORTAL`（cascade failure）
 → inline 関数（cascade）のような連鎖が inline 生成前に検出可能になる。
+
+**マクロは 1 度しか生成しない**。`generate_macros()` は `Success` のマクロに
+ついて、ここで保存したコードを `precomputed_macro_code` から取り出して出力する。
+生成の設定は `macro_codegen()` / `generate_macro_code()` の 1 か所にあり、
+「生成できるか」の判定と実際の出力が同じ生成結果を見る。
+
+- 0.1.16 までは、ここで設定を減らした試し生成（`FieldsDict`・const 位置・
+  bool 戻り値の情報なし）をして結果を捨て、`generate_macros()` で本番の設定で
+  もう一度生成していた。2 つの設定で判定が食い違えば、予測と出力がずれる
+  余地があった（切り替え時に全 26 leg で数え、食い違いは 0 件）。
+- `generate_macros()` のカスケード検査は precompute より厳しい（inline の
+  生成結果も見る）ので、precompute で生成したのに出力されないマクロはあり得る。
+  逆（precompute を経ずに `Success` に来る）は起きないはずだが、
+  `generate_macros()` だけを呼ぶ使い方に備えて、保存が無ければその場で生成する。
+- `--dump-ast-for` / `--dump-types-for` は precompute の生成時に働く
+  （型ダンプは inline 関数の生成より前に stderr に出る）。
+- 判定は `codegen_errors` を見ていない（`generate_macros()` は見て
+  `[CODEGEN_ERROR]` にする）。既存の不整合で、
+  [doc/plan/macrogen-performance-plan.md](plan/macrogen-performance-plan.md) の §9。
 
 ### 4. RustCodegen - 単一関数生成
 
@@ -253,7 +279,8 @@ pub struct RustCodegen<'a> {
     interner: &'a StringInterner,
     enum_dict: &'a EnumDict,
     macro_ctx: &'a MacroInferContext,
-    bindings_info: BindingsInfo,            // bindings.rs 抽出情報
+    bindings_info: &'a BindingsInfo,        // bindings.rs 抽出情報（Driver から借りる）
+    field_types: &'a FieldTypeMap,          // フィールド名 → 型の逆引き表（InferResult から借りる）
     buffer: String,                         // 生成結果バッファ
     incomplete_count: usize,                // 不完全マーカー数
     current_type_param_map: HashMap<InternedStr, String>,   // ジェネリック型パラメータ
@@ -271,6 +298,11 @@ pub struct RustCodegen<'a> {
 #### 設計方針
 
 - **使い捨てインスタンス**: 各関数の生成ごとに新規作成
+- **不変なデータは参照で受け取る**: 1 回の実行で数千個作られるので、実行を
+  通じて変わらないデータ（`BindingsInfo`、`FieldTypeMap`、bool を返すマクロの
+  集合）を `new` / `with_*` の中で clone したり組み立てたりしない。0.1.16 までは
+  ここで逆引き表を毎回作り直しており、実行時間の 6 割を占めていた
+  （[plan/macrogen-performance-plan.md](plan/macrogen-performance-plan.md) の Step 1）
 - **不完全マーカー追跡**: 型が不明な箇所に `__UNKNOWN__` 等を出力し、カウント
 - **未解決シンボル検出**: `KnownSymbols` と照合して未定義シンボルを検出
 - **純粋な変換**: IO を持たず、結果を `GeneratedCode` として返す
@@ -492,11 +524,15 @@ fn generate_inline_fns(&mut self, result: &InferResult) -> io::Result<()> {
             continue;
         }
 
-        // 使い捨てインスタンスを作成
+        // 使い捨てインスタンスを作成（共有データはすべて参照で渡す）
         let codegen = RustCodegen::new(
             self.interner, self.enum_dict, self.macro_ctx,
-            self.bindings_info.clone(), &known_symbols,
-        );
+            &self.bindings_info, &known_symbols,
+            result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict),
+            &result.field_types,
+        )
+            .with_fields_dict(&result.fields_dict)
+            .with_bool_return(false, &self.bool_return_macros);
         let generated = codegen.generate_inline_fn(*name, func_def);
 
         if generated.is_complete() && generated.unresolved_names.is_empty() {
@@ -577,6 +613,85 @@ pub unsafe fn SvPVX(sv: *mut SV) -> *mut c_char {
 // pub unsafe fn SOME_MACRO(x: *mut SV) -> c_int { ... }
 ```
 
+## 出力の決定性
+
+同じ入力からは、常にバイト単位で同じ出力を生成する。`HashMap` / `HashSet` の
+反復順はプロセス毎に変わるので、**反復順を結果に届かせない**。この規則は
+Phase 3 だけでなく、Phase 1 / Phase 2 にも掛かる (生成物はそれらの結果から
+作られる)。
+
+反復順が結果に届く形は 3 つある。どれも、名前の文字列順に並べてから処理する
+ことで避ける。
+
+1. **列挙した順に出力する / 先勝ち・後勝ちで 1 つ選ぶ**
+2. **反復の中で状態を変える** (展開禁止集合への記録、キャッシュへの書き込み)。
+   後の要素の処理が、先の要素の残した状態を読む
+3. **反復の中で `intern()` する**。`InternedStr` の大小は intern 順で、
+   ソートキーとして使われている (`src/intern.rs`)。反復順で intern すると、
+   そのソート結果まで実行ごとに変わる
+
+| Phase | 箇所 | 順序の決め方 |
+|---|---|---|
+| 1 | predefined マクロの `#define` 順 (`PreprocessConfig::to_pp_config`) | 名前順 |
+| 1 | 関数マクロの実引数の事前展開 (`prescan_args`) | 仮引数の宣言順 |
+| 2 | bindings.rs の名前の intern (`RustDeclDict::intern_names` ほか) | 名前順 |
+| 2 | マクロ本体の解析順 (`analyze_all_macros` の Step 1) | マクロ名順 |
+| 2 | 型推論の確定順 (`get_inference_candidates`) | 使用マクロ数 → intern 順 |
+| 2 | 戻り値型・const・bool の伝播順 (`topological_sort_for_resolve`) | 依存順。同順位と循環の残りは名前順 |
+| 2 | struct の typedef 名の逆引き (`get_typedef_for_struct`) | 最初に intern された名前 |
+| 2 | フィールドの一致型 (`compute_consistent_type`) | struct 名順で最初の struct の型 |
+| 2 | 共通フィールドマクロの登録 (`build_common_macro_fields`) | マクロ名順の後勝ち |
+| 3 | マクロの生成順 (`topological_sort_macros`) | 依存順。同順位は名前順 |
+| 3 | inline 関数の生成順 | 名前順 |
+| 3 | 自動生成 struct / typedef alias | 名前順 |
+| 3 | `[CASCADE_UNAVAILABLE]` 等の依存先リスト、`use libc::{...}` | 名前順 |
+| 2 | フィールド名だけの逆引き表 (`FieldTypeMap::build`) | struct 名順の先勝ち |
+| 3 | bitfield setter の引数型 (struct 不明時) | struct 名順で先頭の getter の型 |
+| 3 | 型パラメータ名の置換 (`substitute_type_params`) | パラメータ名順 |
+
+対象外 (順序は不定のまま): `--debug-type-inference` などのデバッグ出力、
+`--apidoc-to-json` の key 順。
+
+### フィールド名だけの逆引き表
+
+Member 式の型は、まず base 式の型から struct を特定して `FieldsDict` で引く。
+特定できないときだけ、フィールド名 → 型の逆引き表
+(`FieldTypeMap`、`src/field_type_map.rs`) を使う。
+
+表は Phase 2 の最後 (`run_inference_with_preprocessor`) で 1 度だけ組み立て、
+`InferResult::field_types` に載せる。Phase 3 は参照で引くだけで、作り直さない。
+中身は次の 2 つを、この優先順でまとめたもの。
+
+1. **bindings.rs 由来**: struct フィールドと bitfield getter。その名前を持つ
+   全 struct で型が一致するときだけ登録する (型が割れる名前は入らない)。
+2. **`FieldsDict` 由来**: C ヘッダの struct メンバー (bindings.rs に無い
+   `body_details` などを含む)。1. に無い名前だけを、struct 名順の先勝ちで足す。
+
+2. で足す分は推測であり、候補の型が割れている名前では外れ得る (例: 無名 struct の
+`lazysv.end` に、無関係な struct の整数型が当たる)。経緯と今後の課題は
+[doc/plan/macrogen-performance-plan.md](plan/macrogen-performance-plan.md) の
+Step 0 と §9。
+
+0.1.16 までは 1. だけの表と 1. + 2. の表を使い分けていた
+(`precompute_macro_generability()` の試し生成は前者、出力用の生成は後者)。
+マクロを 1 度しか生成しなくなって前者の使い手が無くなったので、表は 1 つに
+した。`RustCodegen` は `with_fields_dict()` を呼ぶかどうかに関係なく、
+`new()` に渡された表を引く。
+
+### 検査
+
+- `scripts/multi-perl-smoke.pl` の `deterministic` が、同じ入力から再生成して
+  バイト一致を確認する (→ [multi-perl-testing.md](multi-perl-testing.md))。
+  揺れは確率的にしか現れないので、これは安全網であって証明ではない。
+- 個別の箇所は単体テストで押さえる。テストは対象を作り直しながら繰り返し
+  実行し、`HashMap` の反復順が変わっても結果が同じであることを確かめる
+  (`test_macro_arg_prescan_order_is_deterministic`、
+  `test_topological_sort_for_resolve_is_name_ordered`、
+  `test_get_typedef_for_struct_picks_first_interned`、
+  `test_intern_names_is_name_ordered`、
+  `test_to_pp_config_orders_predefined_by_name`、
+  `field_type_map` の `fields_dict_fills_missing_names_first_struct_by_name_wins`)。
+
 ## ヘルパー関数
 
 モジュールレベルで定義される共通ヘルパー:
@@ -613,6 +728,7 @@ expr_to_rust_ctx() → String (文字列ベースの式生成、既存)
          ▼
 normalize_parens(s: &str) → String
          │
+         ├─ 単なる識別子なら、そのまま返す (is_plain_identifier)
          ├─ syn::parse_str()        文字列 → syn::Expr
          ├─ strip_all_parens()      全 Paren ノードを除去
          ├─ parenthesize()          優先順位に基づく括弧再挿入
@@ -655,6 +771,32 @@ syn::Expr 木のすべての `Expr::Paren` ラッパーノードを再帰的に�
 
 結果が多行（if-else 等）やパース失敗の場合は、
 `strip_outer_parens` 相当のフォールバックを使用。
+
+入力が単なる識別子（`sv` など。ASCII の `[A-Za-z_][A-Za-z0-9_]*`）のときは、
+上の 1.〜4. を通さずにそのまま返す。この形の入力は通しても変わらない
+（予約語を含めて `test_normalize_parens_identifier_shortcut_matches_syn_path`
+で確かめている）。
+
+#### ParenNormalizer（結果のメモ化）
+
+`normalize_parens` は入力文字列だけで結果が決まる。一方で 1 回の呼び出しは
+「`syn::parse_str` → 括弧の付け直し → `quote!` で関数に包む →
+`syn::parse2::<File>` → prettyplease → 本体の切り出し」と重く、しかも同じ
+文字列が何度も渡される（5.42-threaded の 1 回の生成で、呼び出し 15,372 回の
+うち 77% が既出の入力、53% が単なる識別子）。
+
+`ParenNormalizer`（crate 内部）は結果を `HashMap<String, String>` に覚えて
+使い回す。`CodegenDriver` が 1 つ持ち、`RustCodegen::with_paren_normalizer()`
+で各 `RustCodegen` に貸す。
+
+- `RustCodegen` の中では自由関数を直接呼ばず、`self.normalize_parens()` を通す
+  （素通りすると、同じ文字列を何度もパースし直すことになる）。
+- 表を渡されていない `RustCodegen`（Driver を介さずに作った場合）は毎回
+  正規化する。結果は同じ。
+- 表は `Mutex` で包んでいる。`RustCodegen` を `Send + Sync` のままにするためで、
+  生成は単一スレッドなのでロックは競合しない。
+- `static_array_emitter.rs` の 2 か所は自由関数を直接呼ぶ（静的配列の要素だけで
+  呼び出しが少ないので、表は通していない）。
 
 #### 適用箇所
 

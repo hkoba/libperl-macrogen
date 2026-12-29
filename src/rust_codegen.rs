@@ -9,11 +9,12 @@ use crate::ast::{AssertKind, AssignOp, BinOp, BlockItem, CompoundStmt, Declarati
 
 use crate::intern::InternedStr;
 use crate::enum_dict::EnumDict;
+use crate::field_type_map::FieldTypeMap;
 use crate::infer_api::InferResult;
 use crate::intern::StringInterner;
 use crate::macro_infer::{MacroInferContext, MacroInferInfo, MacroParam, ParseResult};
 use crate::rust_decl::RustDeclDict;
-use crate::syn_codegen::normalize_parens;
+use crate::syn_codegen::ParenNormalizer;
 use crate::unified_type::UnifiedType;
 use crate::sexp::SexpPrinter;
 
@@ -1125,61 +1126,12 @@ pub fn mark_lvalue_mut(expr: &Expr, params: &HashSet<InternedStr>, result: &mut 
 // (旧 collect_mut_params 系は Phase 2 の crate::local_usage へ移設した。
 //  GH #16/#22/#23 — Pass Separation Rule)
 
-/// 構造体フィールド名 → 型の逆引きマップを構築
-/// 全構造体で同名フィールドの型が一致する場合のみ含む
 /// 型文字列が関数ポインタ形式（裸 fn または `Option<...fn(...)>`）かを判定する。
 ///
 /// `quote::ToTokens` 経由の出力は `fn (` のようにスペースが入ることがあるため、
 /// `fn(` と `fn (` の両方を許容する。
 fn type_str_is_fn_pointer(ty_str: &str) -> bool {
     ty_str.contains("fn(") || ty_str.contains("fn (")
-}
-
-fn build_field_type_map(dict: Option<&RustDeclDict>) -> HashMap<String, UnifiedType> {
-    let mut map: HashMap<String, UnifiedType> = HashMap::new();
-    let mut conflicts: HashSet<String> = HashSet::new();
-    if let Some(dict) = dict {
-        for st in dict.structs.values() {
-            for field in &st.fields {
-                if conflicts.contains(&field.name) {
-                    continue;
-                }
-                match map.entry(field.name.clone()) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(field.uty.clone());
-                    }
-                    std::collections::hash_map::Entry::Occupied(e) => {
-                        if e.get() != &field.uty {
-                            conflicts.insert(field.name.clone());
-                            e.remove();
-                        }
-                    }
-                }
-            }
-        }
-        // bitfield アクセサ getter の戻り値型を統合。
-        // C ソースの `(*o).op_type` （Member 式）は意味的に「op_type フィールド」
-        // 相当だが、bindings.rs では bitfield アクセサ getter (`pub fn op_type(&self) -> U16`)
-        // として現れる。型推論では同名のフィールドアクセスと同じ扱いで OK。
-        for ((_struct, method), ret_ty) in &dict.bitfield_method_types {
-            if conflicts.contains(method) {
-                continue;
-            }
-            let uty = UnifiedType::from_rust_str(ret_ty);
-            match map.entry(method.clone()) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(uty);
-                }
-                std::collections::hash_map::Entry::Occupied(e) => {
-                    if e.get() != &uty {
-                        conflicts.insert(method.clone());
-                        e.remove();
-                    }
-                }
-            }
-        }
-    }
-    map
 }
 
 /// コード生成の設定
@@ -1453,8 +1405,8 @@ pub struct RustCodegen<'a> {
     enum_dict: &'a EnumDict,
     /// マクロ推論コンテキスト（THX マクロ呼び出し判定用）
     macro_ctx: &'a MacroInferContext,
-    /// bindings.rs から抽出した情報
-    bindings_info: BindingsInfo,
+    /// bindings.rs から抽出した情報（Driver が持つものを借りる）
+    bindings_info: &'a BindingsInfo,
     /// 内部バッファ（生成結果を蓄積）
     buffer: String,
     /// 不完全マーカーの生成回数
@@ -1486,8 +1438,10 @@ pub struct RustCodegen<'a> {
     inline_fn_dict: Option<&'a crate::inline_fn::InlineFnDict>,
     /// FieldsDict への参照（共通フィールドマクロの canonical type 参照用）
     fields_dict: Option<&'a crate::fields_dict::FieldsDict>,
-    /// 構造体フィールド名 → 型の逆引きマップ
-    field_type_map: HashMap<String, UnifiedType>,
+    /// フィールド名 → 型の逆引き表（Phase 2 で構築済み。`field_type_by_name` で引く）
+    field_types: &'a FieldTypeMap,
+    /// 括弧正規化の結果を覚える表（Driver が持つものを借りる。None なら毎回正規化する）
+    paren_normalizer: Option<&'a ParenNormalizer>,
     /// AST ダンプ対象関数名（デバッグ用）
     dump_ast_for: Option<String>,
     /// 型推論ダンプ対象関数名（デバッグ用）
@@ -1504,8 +1458,9 @@ pub struct RustCodegen<'a> {
     codegen_errors: Vec<String>,
     /// このマクロが bool を返すと判定されたか
     is_bool_return: bool,
-    /// codegen で bool を返すと判定されたマクロの集合（呼び出し先の bool 判定用）
-    bool_return_macros: HashSet<InternedStr>,
+    /// codegen で bool を返すと判定されたマクロの集合（呼び出し先の bool 判定用）。
+    /// `with_bool_return` を呼ぶまでは None（= 空集合扱い）
+    bool_return_macros: Option<&'a HashSet<InternedStr>>,
     /// 対象 perl が threaded build か（false なら my_perl 注入を抑止）
     perl_threaded: bool,
 }
@@ -1531,26 +1486,34 @@ pub struct CodegenDriver<'a, W: Write> {
     used_libc_fns: HashSet<String>,
     /// 正常生成された inline 関数名（クロスドメインカスケード検出用）
     successfully_generated_inlines: HashSet<InternedStr>,
-    /// 生成可能と予測されるマクロの集合（inline→macro カスケード検出用）
+    /// 生成可能と判定されたマクロの集合（inline→macro カスケード検出用）
     generatable_macros: HashSet<InternedStr>,
-    /// const ポインタに変換可能なマクロパラメータ: マクロ名 → const パラメータの引数位置集合
-    const_pointer_params: HashMap<InternedStr, HashSet<usize>>,
+    /// `precompute_macro_generability()` が生成したマクロのコード。
+    /// `generate_macros()` が取り出して出力に使う（同じマクロを 2 度生成しない）
+    precomputed_macro_code: HashMap<InternedStr, GeneratedCode>,
     /// bool を返すと判定されたマクロの集合
     bool_return_macros: HashSet<InternedStr>,
+    /// 括弧正規化の結果を覚える表（全関数の生成で共有する）
+    paren_normalizer: ParenNormalizer,
     /// 対象 perl が threaded build か（false なら my_perl 注入を抑止）
     perl_threaded: bool,
 }
 
 impl<'a> RustCodegen<'a> {
     /// 新しい単一関数用コード生成器を作成
+    ///
+    /// 関数 1 個ごとに作り直すので、実行を通じて変わらないデータ
+    /// （`bindings_info` と `field_types`）は参照で受け取る。ここで clone や
+    /// 組み立てをすると、その分が関数の個数（数千）倍になる。
     pub fn new(
         interner: &'a StringInterner,
         enum_dict: &'a EnumDict,
         macro_ctx: &'a MacroInferContext,
-        bindings_info: BindingsInfo,
+        bindings_info: &'a BindingsInfo,
         known_symbols: &'a KnownSymbols,
         rust_decl_dict: Option<&'a RustDeclDict>,
         inline_fn_dict: Option<&'a crate::inline_fn::InlineFnDict>,
+        field_types: &'a FieldTypeMap,
     ) -> Self {
         Self {
             interner,
@@ -1571,12 +1534,13 @@ impl<'a> RustCodegen<'a> {
             rust_decl_dict,
             inline_fn_dict,
             fields_dict: None,
-            field_type_map: build_field_type_map(rust_decl_dict),
+            field_types,
+            paren_normalizer: None,
             dump_ast_for: None,
             dump_types_for: None,
             const_pointer_positions: HashSet::new(),
             is_bool_return: false,
-            bool_return_macros: HashSet::new(),
+            bool_return_macros: None,
             mut_local_names: HashSet::new(),
             current_local_usage: None,
             unused_param_names: HashSet::new(),
@@ -1605,23 +1569,16 @@ impl<'a> RustCodegen<'a> {
     }
 
     /// FieldsDict への参照を設定
+    ///
+    /// struct を特定できるメンバーアクセスの型と、flexible array member の
+    /// 判定をここから引く。
+    ///
+    /// フィールド名だけの逆引き表 (`FieldTypeMap`) は、これを呼ぶかどうかに
+    /// 関係なく `new()` に渡したものを引く（`FieldsDict` 由来の分は
+    /// `FieldTypeMap::build` の時点で入っている）。0.1.16 までは、これを
+    /// 呼ばない `RustCodegen` は bindings.rs 由来の名前しか引けなかった。
     pub fn with_fields_dict(mut self, dict: &'a crate::fields_dict::FieldsDict) -> Self {
         self.fields_dict = Some(dict);
-        // bindings.rs に無い自動生成 struct (body_details 等) の
-        // フィールド型を field_type_map にマージし、Member 式の型推論で
-        // 利用できるようにする。bindings.rs 側で既に登録されている
-        // フィールドは優先する。
-        for (_name, def) in dict.iter_struct_defs() {
-            for m in &def.members {
-                let member_name = self.interner.get(m.name).to_string();
-                if self.field_type_map.contains_key(&member_name) {
-                    continue;
-                }
-                let rust_ty = m.type_repr.to_rust_string(self.interner);
-                self.field_type_map
-                    .insert(member_name, UnifiedType::from_rust_str(&rust_ty));
-            }
-        }
         self
     }
 
@@ -1632,10 +1589,40 @@ impl<'a> RustCodegen<'a> {
     }
 
     /// bool 戻り値フラグと bool マクロ集合を設定
-    pub fn with_bool_return(mut self, is_bool: bool, bool_macros: HashSet<InternedStr>) -> Self {
+    pub fn with_bool_return(mut self, is_bool: bool, bool_macros: &'a HashSet<InternedStr>) -> Self {
         self.is_bool_return = is_bool;
-        self.bool_return_macros = bool_macros;
+        self.bool_return_macros = Some(bool_macros);
         self
+    }
+
+    /// 括弧正規化の結果を覚える表を設定
+    ///
+    /// 同じ表を複数の `RustCodegen` で共有すると、既に正規化した文字列を
+    /// 再び正規化せずに済む。設定しなくても生成結果は同じ。
+    pub(crate) fn with_paren_normalizer(mut self, normalizer: &'a ParenNormalizer) -> Self {
+        self.paren_normalizer = Some(normalizer);
+        self
+    }
+
+    /// 式文字列の括弧を正規化する（`syn_codegen::normalize_parens`）。
+    ///
+    /// この impl の中では自由関数を直接呼ばず、必ずここを通す（表を素通り
+    /// すると、同じ文字列を何度もパースし直すことになる）。
+    fn normalize_parens(&self, s: &str) -> String {
+        match self.paren_normalizer {
+            Some(normalizer) => normalizer.normalize(s),
+            None => crate::syn_codegen::normalize_parens(s),
+        }
+    }
+
+    /// フィールド名だけから型を引く（struct を特定できないときのフォールバック）
+    fn field_type_by_name(&self, field_name: &str) -> Option<&'a UnifiedType> {
+        self.field_types.get(field_name)
+    }
+
+    /// codegen で bool を返すと判定されたマクロか
+    fn is_bool_return_macro(&self, name: &InternedStr) -> bool {
+        self.bool_return_macros.is_some_and(|set| set.contains(name))
     }
 
     /// 指定された関数名が AST ダンプ対象かどうかを判定し、対象なら AST をコメントとして出力
@@ -1949,7 +1936,7 @@ impl<'a> RustCodegen<'a> {
             ExprKind::Member { expr: base, member } | ExprKind::PtrMember { expr: base, member } => {
                 // まず base 式の型から struct を特定し、fields_dict で
                 // メンバ型を正確に引く (同名フィールドが別 struct に存在する
-                // 場合の誤解決を避ける)。見つからなければ field_type_map に
+                // 場合の誤解決を避ける)。見つからなければフィールド名の逆引き表に
                 // フォールバック。
                 let resolve_struct_name = |this: &Self| -> Option<String> {
                     // マクロ推論の type_env を優先
@@ -1986,7 +1973,7 @@ impl<'a> RustCodegen<'a> {
                 // 別 struct に存在するケースの誤解決を避けるため struct 名で
                 // 限定)。ただし C 側で `[T; SVt_LAST]` のようにサイズが定数式で
                 // 未解決の場合は `*mut T` になり配列情報を失うので、
-                // field_type_map (bindings.rs 由来の Array) の方を優先する
+                // フィールド名の逆引き表 (bindings.rs 由来の Array) の方を優先する
                 // フォールバックを組み合わせる。
                 let fd_ty: Option<UnifiedType> = self.fields_dict.and_then(|fd| {
                     let struct_name_str = resolve_struct_name(self)?;
@@ -1998,8 +1985,8 @@ impl<'a> RustCodegen<'a> {
                     }
                     Some(UnifiedType::from_rust_str(&rust_ty))
                 });
-                let ftm_ty = self.field_type_map.get(member_str).cloned();
-                // field_type_map が配列で fields_dict がポインタなら ftm を採用。
+                let ftm_ty = self.field_type_by_name(member_str).cloned();
+                // 逆引き表が配列で fields_dict がポインタなら ftm を採用。
                 // (SVt_LAST のような unresolved サイズで fields_dict が配列情報を失うケース)
                 match (&fd_ty, &ftm_ty) {
                     (Some(fd_ut), Some(ftm_ut))
@@ -2176,7 +2163,7 @@ impl<'a> RustCodegen<'a> {
             ExprKind::AddrOf(_) => true,
             ExprKind::Member { member, .. } | ExprKind::PtrMember { member, .. } => {
                 let member_str = self.interner.get(*member);
-                self.field_type_map.get(member_str).is_some_and(|ut| ut.is_pointer())
+                self.field_type_by_name(member_str).is_some_and(|ut| ut.is_pointer())
             }
             ExprKind::Deref(inner) => {
                 if let Some(ut) = self.infer_expr_type_unified(inner, info) {
@@ -2229,11 +2216,11 @@ impl<'a> RustCodegen<'a> {
     /// 起こすため、呼出側で `.is_some()`/`.is_none()` に変換する。
     fn is_option_fn_pointer_expr(&self, expr: &Expr, info: Option<&MacroInferInfo>) -> bool {
         // Member/PtrMember の直接フォールバック: infer が None を返す
-        // （inline 関数のローカル変数など）場合に備えて、field_type_map で
+        // （inline 関数のローカル変数など）場合に備えて、フィールド名の逆引き表で
         // フィールド名から直接 fn pointer 型か確認する。
         if let ExprKind::Member { member, .. } | ExprKind::PtrMember { member, .. } = &expr.kind {
             let member_str = self.interner.get(*member);
-            if let Some(ut) = self.field_type_map.get(member_str) {
+            if let Some(ut) = self.field_type_by_name(member_str) {
                 let ty_str = ut.to_rust_string();
                 if type_str_is_fn_pointer(&ty_str) {
                     return true;
@@ -2279,7 +2266,7 @@ impl<'a> RustCodegen<'a> {
         // フィールドが bool 型なら != 0 不要
         if let ExprKind::Member { member, .. } | ExprKind::PtrMember { member, .. } = &expr.kind {
             let member_str = self.interner.get(*member);
-            if let Some(ut) = self.field_type_map.get(member_str) {
+            if let Some(ut) = self.field_type_by_name(member_str) {
                 if ut.is_bool() {
                     return expr_str.to_string();
                 }
@@ -2297,7 +2284,7 @@ impl<'a> RustCodegen<'a> {
             return expr_str.to_string();
         }
         // Option<fn(...)> は `!= 0` で比較できず、真偽判定は .is_some()。
-        // field_type_map 経由でフィールド名から検出する。
+        // フィールド名の逆引き表経由で検出する。
         if self.is_option_fn_pointer_expr(expr, info) {
             return format!("{}.is_some()", expr_str);
         }
@@ -2609,7 +2596,7 @@ impl<'a> RustCodegen<'a> {
         // フィールドが bool 型
         if let ExprKind::Member { member, .. } | ExprKind::PtrMember { member, .. } = &expr.kind {
             let member_str = self.interner.get(*member);
-            if let Some(ut) = self.field_type_map.get(member_str) {
+            if let Some(ut) = self.field_type_by_name(member_str) {
                 if ut.is_bool() {
                     return true;
                 }
@@ -2619,7 +2606,7 @@ impl<'a> RustCodegen<'a> {
         if let ExprKind::Call { func, .. } = &expr.kind {
             if let ExprKind::Ident(name) = &func.kind {
                 // 0. codegen で bool と判定されたマクロ
-                if self.bool_return_macros.contains(name) {
+                if self.is_bool_return_macro(name) {
                     return true;
                 }
                 let func_name = self.interner.get(*name);
@@ -2648,7 +2635,7 @@ impl<'a> RustCodegen<'a> {
         }
         // MacroCall の場合も bool_return_macros をチェック
         if let ExprKind::MacroCall { name, .. } = &expr.kind {
-            if self.bool_return_macros.contains(name) {
+            if self.is_bool_return_macro(name) {
                 return true;
             }
         }
@@ -2943,25 +2930,25 @@ impl<'a> RustCodegen<'a> {
                 let mut syn_expr = self.build_syn_expr_with_type_hint(expr, Some(info), type_hint.as_deref());
 
                 if self.current_return_type.as_ref().is_some_and(|ut| ut.is_void()) {
-                    let s = normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
+                    let s = self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
                     self.writeln(&format!("{}{};", body_indent, s));
                 } else if self.current_return_type.as_ref().is_some_and(|ut| ut.is_bool())
                     && !self.is_bool_expr_with_dict(expr)
                     && !crate::syn_codegen::is_bool_syn_expr(&syn_expr) {
                     if self.is_pointer_expr_unified(expr, Some(info))
                         || self.infer_expr_type_unified(expr, Some(info)).is_some_and(|ut| ut.is_pointer()) {
-                        let s = normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
+                        let s = self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
                         // `!x.is_null()` 直付けだと x が cast の場合に
                         // `x as T.is_null()` と解釈される。必ず括弧で包む。
                         self.writeln(&format!("{}!({}).is_null()", body_indent, s));
                     } else {
                         syn_expr = crate::syn_codegen::wrap_as_bool(syn_expr);
-                        let s = normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
+                        let s = self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
                         self.writeln(&format!("{}{}", body_indent, s));
                     }
                 } else {
                     syn_expr = self.cast_return_syn_expr_if_needed(expr, Some(info), syn_expr);
-                    let s = normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
+                    let s = self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr));
                     self.writeln(&format!("{}{}", body_indent, s));
                 }
             }
@@ -3138,9 +3125,14 @@ impl<'a> RustCodegen<'a> {
         if self.current_type_param_map.is_empty() {
             return type_str.to_string();
         }
+        // 置換は逐次適用なので、置換後の generic 名が別のパラメータ名と一致すると
+        // 結果が適用順に依存する。HashMap の反復順に任せず、パラメータ名順に固定する。
+        let mut entries: Vec<(&str, &String)> = self.current_type_param_map.iter()
+            .map(|(param_name, generic_name)| (self.interner.get(*param_name), generic_name))
+            .collect();
+        entries.sort();
         let mut result = type_str.to_string();
-        for (param_name, generic_name) in &self.current_type_param_map {
-            let name_str = self.interner.get(*param_name);
+        for (name_str, generic_name) in entries {
             // 単語境界を考慮した置換（部分文字列一致を避ける）
             result = replace_word(&result, name_str, generic_name);
         }
@@ -4292,7 +4284,7 @@ impl<'a> RustCodegen<'a> {
                     for (i, arg) in args.iter().enumerate() {
                         if generics.contains_key(&(i as i32)) {
                             let syn_arg = self.build_syn_expr(arg, info);
-                            type_args.push(normalize_parens(&expr_to_string(&syn_arg)));
+                            type_args.push(self.normalize_parens(&expr_to_string(&syn_arg)));
                         } else {
                             value_args.push(self.build_arg_string_unified(arg, info, callee_name, value_idx));
                             value_idx += 1;
@@ -4322,7 +4314,7 @@ impl<'a> RustCodegen<'a> {
                     } else { vec![] };
                     for arg in args {
                         let arg_str = expr_to_string(&self.build_syn_expr(arg, info));
-                        a.push(normalize_parens(&arg_str));
+                        a.push(self.normalize_parens(&arg_str));
                     }
                     syn::parse_str(&format!("{}({})", name_str, a.join(", ")))
                         .unwrap_or_else(|_| int_lit(0))
@@ -4382,12 +4374,12 @@ impl<'a> RustCodegen<'a> {
                     let c = self.build_syn_expr(real_cond, info);
                     let c_str = expr_to_string(&c);
                     let cond_str = self.wrap_as_bool_condition(real_cond, &c_str, info);
-                    format!("assert!({}, \"{}\")", normalize_parens(&cond_str), msg)
+                    format!("assert!({}, \"{}\")", self.normalize_parens(&cond_str), msg)
                 } else {
                     let c = self.build_syn_expr(condition, info);
                     let c_str = expr_to_string(&c);
                     if is_boolean_expr(condition) || self.is_bool_expr_with_dict(condition) {
-                        format!("assert!({})", normalize_parens(&c_str))
+                        format!("assert!({})", self.normalize_parens(&c_str))
                     } else if self.is_pointer_expr_unified(condition, info)
                         || self.infer_expr_type_unified(condition, info).is_some_and(|ut| ut.is_pointer()) {
                         // `.is_null()` をくっつける際は受け手側を括弧で囲む。
@@ -4395,7 +4387,7 @@ impl<'a> RustCodegen<'a> {
                         // `!*(x.is_null())` と解釈されるため。
                         format!("assert!(!({}).is_null())", c_str)
                     } else {
-                        format!("assert!({} != 0)", normalize_parens(&c_str))
+                        format!("assert!({} != 0)", self.normalize_parens(&c_str))
                     }
                 };
                 let result = match kind {
@@ -4540,7 +4532,7 @@ impl<'a> RustCodegen<'a> {
                 syn_expr = self.cast_arg_syn_if_needed(syn_expr, actual_ty.as_deref(), &expected_ty);
             }
         }
-        normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
+        self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
     }
 
     /// 引数のキャスト挿入を syn::Expr レベルで実施。
@@ -4639,7 +4631,7 @@ impl<'a> RustCodegen<'a> {
     /// 2. そのフィールドが「関数ポインタ」と判定できる
     ///    - 第一に共通フィールドマクロ（`_XPVCV_COMMON` 等）由来の canonical
     ///      type で判定（C ソース由来）
-    ///    - フォールバックとして bindings.rs 由来の `field_type_map` で判定
+    ///    - フォールバックとしてフィールド名の逆引き表 (`FieldTypeMap`) で判定
     ///      （文字列ヒューリスティク: `fn(` を含む）
     ///
     /// 当てはまらなければ `None` を返し、呼び出し側は通常の Call 生成パスへ進む。
@@ -4668,7 +4660,7 @@ impl<'a> RustCodegen<'a> {
         // typedef（例: `share_proc_t`）の場合は RustDeclDict.types で解決する。
         if !is_fn_ptr {
             let field_name = self.interner.get(member_id);
-            if let Some(ut) = self.field_type_map.get(field_name) {
+            if let Some(ut) = self.field_type_by_name(field_name) {
                 let ty_str = ut.to_rust_string();
                 if type_str_is_fn_pointer(&ty_str) {
                     is_fn_ptr = true;
@@ -4771,7 +4763,7 @@ impl<'a> RustCodegen<'a> {
     fn build_inc_dec_stmt(&mut self, inner: &Expr, info: Option<&MacroInferInfo>,
                           is_inc: bool, indent: &str) -> String {
         let (step, _lv) = self.build_inc_dec_step_expr(inner, info, is_inc);
-        let s = normalize_parens(&crate::syn_codegen::expr_to_string(&step));
+        let s = self.normalize_parens(&crate::syn_codegen::expr_to_string(&step));
         format!("{}{};", indent, s)
     }
 
@@ -4871,9 +4863,13 @@ impl<'a> RustCodegen<'a> {
                         // ケースに対応 (`set_op_moresib(bool)` 等の E0308)。
                         let arg_val = if let Some(dict) = self.rust_decl_dict {
                             // bitfield_method_types: (struct, method) → ret_ty
-                            // struct 名が不明なケースは任意の一致で決める
+                            // struct 名が不明なので、同名 getter を持つ struct のうち
+                            // 名前順で先頭のものの型で決める。HashMap の反復順で
+                            // 選ぶと、struct 間で型が違う場合に生成物が実行ごとに
+                            // 揺れる。
                             let ret_ty = dict.bitfield_method_types.iter()
-                                .find(|((_, m), _)| m == &method_name)
+                                .filter(|((_, m), _)| m == &method_name)
+                                .min_by(|a, b| a.0.cmp(b.0))
                                 .map(|(_, ty)| ty.clone());
                             if let Some(ty) = ret_ty {
                                 cast_syn_expr(r, &ty)
@@ -4960,7 +4956,7 @@ impl<'a> RustCodegen<'a> {
     /// lvalue 用の文字列を構築（`build_lvalue_syn_expr` の文字列化版）
     fn build_lvalue_string(&mut self, expr: &Expr, info: Option<&MacroInferInfo>) -> String {
         let syn_expr = self.build_lvalue_syn_expr(expr, info);
-        normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
+        self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
     }
 
     /// build_syn_expr + type_hint 適用（generate_macro のトップレベル用）
@@ -5007,7 +5003,7 @@ impl<'a> RustCodegen<'a> {
                         if !self.is_bool_expr_with_dict(expr) && !is_bool_syn_expr(&syn_expr) {
                             syn_expr = wrap_as_bool(syn_expr);
                         }
-                        let s = normalize_parens(&expr_to_string(&syn_expr));
+                        let s = self.normalize_parens(&expr_to_string(&syn_expr));
                         return format!("{}return {};", indent, s);
                     }
                 }
@@ -5015,7 +5011,7 @@ impl<'a> RustCodegen<'a> {
         }
         let mut syn_expr = self.build_syn_expr(expr, info);
         syn_expr = self.cast_return_syn_expr_if_needed(expr, info, syn_expr);
-        let s = normalize_parens(&expr_to_string(&syn_expr));
+        let s = self.normalize_parens(&expr_to_string(&syn_expr));
         format!("{}return {};", indent, s)
     }
 
@@ -5143,7 +5139,7 @@ impl<'a> RustCodegen<'a> {
 
         match op {
             AssignOp::Assign => {
-                let r = normalize_parens(&expr_to_string(&r_syn));
+                let r = self.normalize_parens(&expr_to_string(&r_syn));
                 format!("{}{} = {};", indent, l, r)
             }
             AssignOp::AddAssign | AssignOp::SubAssign => {
@@ -5154,12 +5150,12 @@ impl<'a> RustCodegen<'a> {
                     let r = expr_to_string(&r_usize);
                     format!("{}{} = {}.{}({});", indent, l, l, method, r)
                 } else {
-                    let r = normalize_parens(&expr_to_string(&r_syn));
+                    let r = self.normalize_parens(&expr_to_string(&r_syn));
                     format!("{}{} {} {};", indent, l, assign_op_to_rust(*op), r)
                 }
             }
             _ => {
-                let r = normalize_parens(&expr_to_string(&r_syn));
+                let r = self.normalize_parens(&expr_to_string(&r_syn));
                 format!("{}{} {} {};", indent, l, assign_op_to_rust(*op), r)
             }
         }
@@ -5168,7 +5164,7 @@ impl<'a> RustCodegen<'a> {
     /// 式を文字列に変換（syn::Expr 経由で生成）
     fn build_expr_string(&mut self, expr: &Expr, info: Option<&MacroInferInfo>) -> String {
         let syn_expr = self.build_syn_expr(expr, info);
-        normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
+        self.normalize_parens(&crate::syn_codegen::expr_to_string(&syn_expr))
     }
 
     /// 文を Rust コードに変換（マクロ用）— 統一ヘルパーに委譲
@@ -5662,7 +5658,7 @@ impl<'a> RustCodegen<'a> {
                                 }
                             }
                         }
-                        let init_expr = normalize_parens(&crate::syn_codegen::expr_to_string(&init_syn));
+                        let init_expr = self.normalize_parens(&crate::syn_codegen::expr_to_string(&init_syn));
                         // null リテラルの場合は型推論に任せて std::ptr::null_mut()
                         let init_expr = if is_null_literal(expr) && ty.contains("*mut") {
                             "std::ptr::null_mut()".to_string()
@@ -5736,7 +5732,7 @@ impl<'a> RustCodegen<'a> {
                 let cond_str = self.build_expr_string(cond, None);
                 // 条件が既に bool なら != 0 を追加しない
                 let cond_bool = self.wrap_as_bool_condition_inline(cond, &cond_str);
-                let mut result = format!("{}if {} {{\n", indent, normalize_parens(&cond_bool));
+                let mut result = format!("{}if {} {{\n", indent, self.normalize_parens(&cond_bool));
                 let nested_indent = format!("{}    ", indent);
                 result.push_str(&self.stmt_to_rust_inline(then_stmt, &nested_indent));
                 result.push_str("\n");
@@ -5774,7 +5770,7 @@ impl<'a> RustCodegen<'a> {
                 // if 側 (:5822) と同様 normalize_parens で外側括弧を除去しないと
                 // `while (cond)` が unused_parens になる
                 let cond_bool = self.wrap_as_bool_condition_inline(cond, &cond_str);
-                let mut result = format!("{}while {} {{\n", indent, normalize_parens(&cond_bool));
+                let mut result = format!("{}while {} {{\n", indent, self.normalize_parens(&cond_bool));
                 let nested_indent = format!("{}    ", indent);
                 result.push_str(&self.stmt_to_rust_inline(body, &nested_indent));
                 result.push_str("\n");
@@ -5804,7 +5800,7 @@ impl<'a> RustCodegen<'a> {
                     let cond_str = self.build_expr_string(cond_expr, None);
                     // 条件が既に bool なら != 0 を追加しない (外側括弧除去は While と同様)
                     let cond_bool = self.wrap_as_bool_condition_inline(cond_expr, &cond_str);
-                    result.push_str(&format!("{}while {} {{\n", nested_indent, normalize_parens(&cond_bool)));
+                    result.push_str(&format!("{}while {} {{\n", nested_indent, self.normalize_parens(&cond_bool)));
                 } else {
                     result.push_str(&format!("{}loop {{\n", nested_indent));
                 }
@@ -5860,7 +5856,7 @@ impl<'a> RustCodegen<'a> {
                 // `!{}` 直付けだと `!a < b` のように優先順位で Lt が bind され、
                 // `cannot apply ! to pointer` 等の誤生成になる。
                 let break_cond = if is_boolean_expr(cond) {
-                    normalize_parens(&format!("!({})", cond_str))
+                    self.normalize_parens(&format!("!({})", cond_str))
                 } else {
                     format!("{} == 0", cond_str)
                 };
@@ -6118,8 +6114,9 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
             used_libc_fns: HashSet::new(),
             successfully_generated_inlines: HashSet::new(),
             generatable_macros: HashSet::new(),
-            const_pointer_params: HashMap::new(),
+            precomputed_macro_code: HashMap::new(),
             bool_return_macros: HashSet::new(),
+            paren_normalizer: ParenNormalizer::new(),
             // デフォルトは threaded（後方互換）。`generate()` で
             // result.perl_build_mode から書き換える。
             perl_threaded: true,
@@ -6218,15 +6215,12 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
             self.writer.write_all(static_arrays.source.as_bytes())?;
         }
 
-        // マクロの生成可能性を事前計算（inline→macro カスケード検出用）
-        self.precompute_macro_generability(result, &known_symbols);
+        // Phase 2 の解析結果を収集（inline/macro 両方で使用）。
+        // precompute がマクロを本番の設定で生成するので、その前に済ませる
+        self.collect_bool_return_macros(result);
 
-        // Phase 2 の解析結果を収集（inline/macro 両方で使用）
-        for (&name, info) in &result.infer_ctx.macros {
-            if info.is_bool_return {
-                self.bool_return_macros.insert(name);
-            }
-        }
+        // マクロを生成し、生成できたものを記録する（inline→macro カスケード検出用）
+        self.precompute_macro_generability(result, &known_symbols);
 
         // inline 関数セクション
         if self.config.emit_inline_fns {
@@ -6293,11 +6287,58 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
         Ok(())
     }
 
-    /// マクロの生成可能性を事前計算
+    /// Phase 2 が bool を返すと判定したマクロの集合を取り込む
+    fn collect_bool_return_macros(&mut self, result: &InferResult) {
+        self.bool_return_macros = result.infer_ctx.macros.iter()
+            .filter(|(_, info)| info.is_bool_return)
+            .map(|(&name, _)| name)
+            .collect();
+    }
+
+    /// マクロ 1 個分の `RustCodegen` を、出力に使う設定で用意する
+    fn macro_codegen<'s>(
+        &'s self,
+        result: &'s InferResult,
+        known_symbols: &'s KnownSymbols,
+        info: &MacroInferInfo,
+    ) -> RustCodegen<'s> {
+        // const/mut と bool 戻り値は Phase 2 (resolve_param_and_return_types) で
+        // 確定済み。MacroInferInfo から読むだけ
+        RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, &self.bindings_info, known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict), &result.field_types)
+            .with_perl_threaded(self.perl_threaded)
+            .with_fields_dict(&result.fields_dict)
+            .with_paren_normalizer(&self.paren_normalizer)
+            .with_const_pointer_positions(info.const_pointer_positions.clone())
+            .with_bool_return(info.is_bool_return, &self.bool_return_macros)
+    }
+
+    /// 生成対象 (`GenerateStatus::Success`) のマクロ 1 個を生成する
     ///
-    /// inline 関数生成前に呼び出し、マクロ→マクロのカスケード検査をシミュレートして
-    /// 正常に生成可能なマクロの集合を構築する。
-    /// inline→macro のカスケード検出に使用する。
+    /// `precompute_macro_generability()` と `generate_macros()` はどちらも
+    /// ここを通る。設定が 1 か所にあるので、「生成できるか」の判定と実際の
+    /// 出力が同じ生成結果を見る。
+    fn generate_macro_code(
+        &self,
+        result: &InferResult,
+        known_symbols: &KnownSymbols,
+        info: &MacroInferInfo,
+    ) -> GeneratedCode {
+        self.macro_codegen(result, known_symbols, info)
+            .with_dump_ast_for(self.config.dump_ast_for.clone())
+            .with_dump_types_for(self.config.dump_types_for.clone())
+            .generate_macro(info)
+    }
+
+    /// マクロを生成し、正常に生成できたものの集合を作る
+    ///
+    /// inline 関数はマクロより先に出力するが、inline→macro のカスケード検出には
+    /// 「呼び出し先のマクロが生成できるか」が要る。そこで inline 関数の生成前に
+    /// ここでマクロを生成しておく（マクロ→マクロのカスケード検査も
+    /// `generate_macros()` と同じ規則でたどる）。
+    ///
+    /// 生成したコードは `precomputed_macro_code` に残し、`generate_macros()` が
+    /// そのまま出力に使う。0.1.16 までは、ここでは設定を減らした試し生成を
+    /// して結果を捨て、`generate_macros()` でもう一度生成していた。
     fn precompute_macro_generability(&mut self, result: &InferResult, known_symbols: &KnownSymbols) {
         // 対象マクロを収集
         let macros: Vec<_> = result.infer_ctx.macros.iter()
@@ -6341,19 +6382,15 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                 continue;
             }
 
-            // get_macro_status + trial codegen による判定
+            // get_macro_status + 実際の生成結果による判定
             let status = self.get_macro_status(info);
             if status == GenerateStatus::Success {
-                // 実際に codegen を試行して完全性を確認
-                let codegen = RustCodegen::new(
-                    self.interner, self.enum_dict, self.macro_ctx,
-                    self.bindings_info.clone(), &known_symbols,
-                    result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict),
-                ).with_perl_threaded(self.perl_threaded);
-                let generated = codegen.generate_macro(info);
+                let generated = self.generate_macro_code(result, known_symbols, info);
                 if generated.is_complete() && !generated.has_unresolved_names() {
                     self.generatable_macros.insert(name);
                 }
+                // generate_macros() に引き継ぐ
+                self.precomputed_macro_code.insert(name, generated);
             }
         }
     }
@@ -6416,12 +6453,13 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                 continue;
             }
 
-            let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, self.bindings_info.clone(), known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict))
+            let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, &self.bindings_info, known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict), &result.field_types)
                 .with_perl_threaded(self.perl_threaded)
                 .with_dump_ast_for(self.config.dump_ast_for.clone())
                         .with_dump_types_for(self.config.dump_types_for.clone())
                 .with_fields_dict(&result.fields_dict)
-                .with_bool_return(false, self.bool_return_macros.clone());
+                .with_paren_normalizer(&self.paren_normalizer)
+                .with_bool_return(false, &self.bool_return_macros);
             let generated = codegen.generate_inline_fn(**name, func_def);
 
             if generated.has_unresolved_names() {
@@ -6650,20 +6688,9 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
         let sorted_names = self.topological_sort_macros(&macros);
 
         // ── Phase 2 の解析結果を参照 ──
-        // const/mut, bool 戻り値は Phase 2 (resolve_param_and_return_types) で確定済み
-        // MacroInferInfo.const_pointer_positions, is_bool_return を参照する
-        let mut callee_const_params: HashMap<InternedStr, HashSet<usize>> = HashMap::new();
-        let mut bool_return_macros: HashSet<InternedStr> = HashSet::new();
-        for (&name, info) in &result.infer_ctx.macros {
-            if !info.const_pointer_positions.is_empty() {
-                callee_const_params.insert(name, info.const_pointer_positions.clone());
-            }
-            if info.is_bool_return {
-                bool_return_macros.insert(name);
-            }
-        }
-        self.const_pointer_params = callee_const_params;
-        self.bool_return_macros = bool_return_macros;
+        // generate() 経由なら収集済みだが、このメソッドだけを呼ぶ使い方でも
+        // 同じ結果になるよう、ここでも取り込む（内容は同じ）
+        self.collect_bool_return_macros(result);
 
         // 正常生成されたマクロを追跡
         let mut successfully_generated: HashSet<InternedStr> = HashSet::new();
@@ -6762,18 +6789,14 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
             let status = self.get_macro_status(info);
             match status {
                 GenerateStatus::Success => {
-                    // 新しい RustCodegen を使ってマクロを生成
-                    let const_positions = self.const_pointer_params.get(&name)
-                        .cloned().unwrap_or_default();
-                    let is_bool = self.bool_return_macros.contains(&name);
-                    let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, self.bindings_info.clone(), known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict))
-                        .with_perl_threaded(self.perl_threaded)
-                        .with_dump_ast_for(self.config.dump_ast_for.clone())
-                        .with_dump_types_for(self.config.dump_types_for.clone())
-                        .with_fields_dict(&result.fields_dict)
-                        .with_const_pointer_positions(const_positions)
-                        .with_bool_return(is_bool, self.bool_return_macros.clone());
-                    let generated = codegen.generate_macro(info);
+                    // precompute_macro_generability() が生成済みなら、それを使う。
+                    // ここに来るマクロは precompute でも生成対象になっているはずだが
+                    // （カスケード検査は precompute の方が緩い）、このメソッドだけを
+                    // 呼ぶ使い方に備えて、無ければその場で生成する
+                    let generated = match self.precomputed_macro_code.remove(&name) {
+                        Some(generated) => generated,
+                        None => self.generate_macro_code(result, known_symbols, info),
+                    };
 
                     if generated.has_unresolved_names() {
                         // 未解決シンボルあり：コメントアウトして出力
@@ -6885,15 +6908,8 @@ impl<'a, W: Write> CodegenDriver<'a, W> {
                     let thx_info = if info.is_thx_dependent { " [THX]" } else { "" };
                     writeln!(self.writer, "// [GENERIC_UNSUPPORTED] {}{} - Rust cannot cast to generic type T", name_str, thx_info)?;
                     // コメントアウトしたコードを出力
-                    let const_positions = self.const_pointer_params.get(&name)
-                        .cloned().unwrap_or_default();
-                    let is_bool = self.bool_return_macros.contains(&name);
-                    let codegen = RustCodegen::new(self.interner, self.enum_dict, self.macro_ctx, self.bindings_info.clone(), known_symbols, result.rust_decl_dict.as_ref(), Some(&result.inline_fn_dict))
-                        .with_perl_threaded(self.perl_threaded)
-                        .with_fields_dict(&result.fields_dict)
-                        .with_const_pointer_positions(const_positions)
-                        .with_bool_return(is_bool, self.bool_return_macros.clone());
-                    let generated = codegen.generate_macro(info);
+                    let generated = self.macro_codegen(result, known_symbols, info)
+                        .generate_macro(info);
                     for line in generated.code.lines() {
                         writeln!(self.writer, "// {}", line)?;
                     }

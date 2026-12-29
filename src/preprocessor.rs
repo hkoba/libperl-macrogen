@@ -615,7 +615,8 @@ impl Preprocessor {
                             TokenKind::Eof => break,
                             TokenKind::Hash => {
                                 // #define ディレクティブを処理
-                                if let Err(_) = self.process_directive(token.loc) {
+                                if let Err(e) = self.process_directive(token.loc) {
+                                    self.warn_predefined_aborted(&e);
                                     break;
                                 }
                             }
@@ -623,7 +624,10 @@ impl Preprocessor {
                             _ => {} // その他のトークンは無視
                         }
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        self.warn_predefined_aborted(&e);
+                        break;
+                    }
                 }
             }
 
@@ -632,6 +636,17 @@ impl Preprocessor {
             // 仮想ファイルソースをポップ
             self.sources.pop();
         }
+    }
+
+    /// predefined マクロの定義を途中で打ち切ったことを stderr に残す。
+    ///
+    /// 打ち切ると、それ以降 (名前順で後ろ) の predefined マクロが全て未定義の
+    /// まま進む。黙って落とすと原因に辿り着けないので、止まった位置を出す。
+    fn warn_predefined_aborted(&self, err: &CompileError) {
+        eprintln!(
+            "[predefined] {} — the remaining predefined macros are NOT defined",
+            err.format_with_files(&self.files),
+        );
     }
 
     /// 文字列をトークン列に変換
@@ -2662,7 +2677,7 @@ impl Preprocessor {
                 }
 
                 // 引数をprescan（# や ## で使われない引数は先に展開される）
-                let prescanned_args = self.prescan_args(&arg_map)?;
+                let prescanned_args = self.prescan_args(params, &arg_map)?;
 
                 let expanded = self.expand_tokens(&def.body, &arg_map, &prescanned_args)?;
                 // 全トークンに展開禁止情報と呼び出し位置を適用
@@ -2837,12 +2852,45 @@ impl Preprocessor {
 
     /// マクロ引数をprescan（展開）する
     /// C標準: # や ## で使われない引数は先に展開される
-    fn prescan_args(&mut self, args: &HashMap<InternedStr, Vec<Token>>) -> Result<HashMap<InternedStr, Vec<Token>>, CompileError> {
+    ///
+    /// 仮引数の宣言順 (`params`) に展開する。`args` は HashMap で反復順が実行
+    /// ごとに変わるが、引数の展開は互いに独立ではない (展開禁止集合
+    /// `no_expand_registry` への記録、`##` で作る識別子の intern、TokenId の
+    /// 採番、`?` で返る最初のエラーを共有する) ので、順序が変わると相互再帰する
+    /// マクロを 2 つの引数に渡したときの展開結果まで変わる。
+    ///
+    /// TinyCC (`macro_arg_subst`, tccpp.c) は置換リストを先頭から走査し、各引数を
+    /// 「`#` / `##` の被演算子でない最初の使用時」に 1 度だけ展開して使い回す
+    /// (`s->e`)。使われない引数は展開しない。ここでは全引数を先に展開する
+    /// 従来の挙動を保ち、順序だけを固定している。
+    fn prescan_args(
+        &mut self,
+        params: &[InternedStr],
+        args: &HashMap<InternedStr, Vec<Token>>,
+    ) -> Result<HashMap<InternedStr, Vec<Token>>, CompileError> {
         let mut prescanned = HashMap::new();
-        for (param, tokens) in args.iter() {
-            // 引数トークンを展開（再帰的マクロ展開）
-            let expanded = self.expand_token_list(tokens)?;
-            prescanned.insert(*param, expanded);
+        for param in params {
+            // 仮引数名が重複する定義 (`#define F(a, a)`。C では不正だが、ここでは
+            // 弾いていない) でも、キーごとに 1 度だけ展開する。
+            if prescanned.contains_key(param) {
+                continue;
+            }
+            if let Some(tokens) = args.get(param) {
+                // 引数トークンを展開（再帰的マクロ展開）
+                let expanded = self.expand_token_list(tokens)?;
+                prescanned.insert(*param, expanded);
+            }
+        }
+        // `params` に無いキー: GNU 形式 `NAME...` で別名として登録される
+        // `__VA_ARGS__` のみ (高々 1 個)。複数あっても名前順で決定的にする。
+        let mut rest: Vec<InternedStr> = args.keys()
+            .copied()
+            .filter(|param| !prescanned.contains_key(param))
+            .collect();
+        rest.sort_by(|a, b| self.interner.get(*a).cmp(self.interner.get(*b)));
+        for param in rest {
+            let expanded = self.expand_token_list(&args[&param])?;
+            prescanned.insert(param, expanded);
         }
         Ok(prescanned)
     }

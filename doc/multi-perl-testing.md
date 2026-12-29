@@ -62,6 +62,10 @@ $ PATH=$PWD/tmp/perls/v5.42.3/bin:$PATH perl scripts/multi-perl-smoke.pl --requi
 
 - `require-perl` — ambient perl が `--require X.Y-MODE` と一致 (PATH/イメージ取り違え検出)
 - `exit-status` — macrogen が正常終了し出力が非空
+- `deterministic` — 同じ入力からもう一度生成し、出力がバイト一致すること。
+  `HashMap` の反復順 (プロセス毎に変わる) が生成物に漏れる退行を検出する。
+  揺れは確率的に現れるので、調査時は `--rerun N` (wrapper にも同名フラグ) で
+  回数を増やす。食い違った出力は `macro_bindings.rerun.rs` に残る
 - `perl-mode` — stderr の `[perl-mode] Threaded|NonThreaded` がモードと一致
 - `must-generate/<NAME>` — macrogen 本体の `--require-codegen-list` に委譲。
   失敗理由 (CASCADE_UNAVAILABLE の依存先、apidoc 宣言なし等) がそのまま出る

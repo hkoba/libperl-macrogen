@@ -17,6 +17,7 @@
 #   MP_SHELL_ON_FAIL   1 なら検査失敗時に対話 shell へ
 #   MP_BASELINE        1 なら --baseline
 #   MP_STRICT          1 なら --strict
+#   MP_RERUN           空でなければ --rerun に渡す (決定性検査の再生成回数)
 #   MP_USE_ARCHIVE     auto|yes|no: EOL Debian の apt を archive.debian.org へ
 #                      書き換えるか (auto = stretch/buster のとき)
 #   MP_DOWNSTREAM_TEST 1 なら downstream で cargo test --workspace も実行
@@ -70,6 +71,7 @@ case $subcmd in
         args=(--require "${MP_LEG:?MP_LEG not set}" --out /out)
         [ "${MP_BASELINE:-0}" = 1 ] && args+=(--baseline)
         [ "${MP_STRICT:-0}" = 1 ] && args+=(--strict)
+        [ -n "${MP_RERUN:-}" ] && args+=(--rerun "$MP_RERUN")
         [ $# -gt 0 ] && args+=(-- "$@")
         perl scripts/multi-perl-smoke.pl "${args[@]}"
         st=$?

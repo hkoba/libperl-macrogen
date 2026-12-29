@@ -23,15 +23,22 @@ src/apidoc_data.rs::EMBEDDED_APIDOC で include_bytes! によりバイナリに�
   ~/.cache/libperl-macrogen/apidoc-v$VERSION/apidoc/
 ```
 
-`build.rs` には **2 つの取得経路** がある:
+`build.rs` は次の順で取得経路を選ぶ (詳細は `build.rs` 冒頭のコメント):
 
 | 経路 | 条件 | 動作 |
 |------|------|------|
+| ダウンロード | 環境変数 `LIBPERL_APIDOC_URL` が設定されている | その URL から `curl` コマンドで取得する (`curl` が PATH に必要。失敗したらビルドを止める) |
 | ローカル | `Path::new("apidoc").is_dir()` が真 | `tar -czf` で apidoc/ を直接固める |
-| ダウンロード | ローカルが無い | GitHub Releases `apidoc-v$VERSION` の `apidoc.tar.gz` を ureq で取得 |
+| 同梱 | crate ルートに `apidoc.tar.gz` がある | そのままコピーする (ネットワーク不要) |
+| 最終手段 | 上のどれでもない | 空の tar.gz を置いて `cargo:warning` を出す |
 
 `Cargo.toml` の `exclude = ["apidoc/", ...]` により **crates.io publish 時は apidoc/
-が除外される** ため、crates.io 経由で利用される場合のみダウンロード経路を踏む。
+が除外される** ため、crates.io 経由で利用される場合は同梱の `apidoc.tar.gz` を
+コピーする経路を踏む (0.1.4 以降)。
+
+> 0.1.16 までは、ダウンロードに `ureq` クレート (build-dependency) を使っていた。
+> この経路を使わないビルドでも TLS スタックなど約 45 クレートのコンパイルが
+> 毎回かかっていたので、`curl` コマンドの呼び出しに置き換えた。
 
 ---
 
@@ -51,6 +58,10 @@ git checkout には `apidoc/` が含まれるので **build.rs はローカル�
 libperl-macrogen` するだけで反映される。GitHub Release の差し替えは不要。
 
 ### 2. **crates.io 公開版** を利用する consumer（将来）
+
+> 注: この節は GitHub Release からのダウンロードを前提にした記述のままで、
+> 同梱の `apidoc.tar.gz` を使うようになった 0.1.4 (c18b7e1) 以降の手順には
+> 更新されていない。
 
 `exclude` で apidoc/ が落ちるので build.rs はダウンロード経路を踏む。
 

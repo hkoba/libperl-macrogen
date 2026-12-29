@@ -36,7 +36,7 @@
 //! ```
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use crate::perl_config::{get_perl_config, PerlConfigError, get_default_target_dir};
@@ -166,11 +166,16 @@ impl PreprocessConfig {
 
     /// PPConfig に変換
     pub(crate) fn to_pp_config(&self) -> PPConfig {
+        // `defines` は HashMap なので名前順に並べる。predefined マクロはこの順に
+        // `#define` されるので、反復順のままだと名前の intern 順と `<cmdline>` の
+        // 行番号が実行ごとに変わる。
+        let mut predefined: Vec<(String, Option<String>)> = self.defines.iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        predefined.sort();
         PPConfig {
             include_paths: self.include_paths.clone(),
-            predefined: self.defines.iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            predefined,
             debug_pp: self.debug_pp,
             target_dir: self.target_dir.clone(),
             emit_markers: self.emit_markers,
@@ -755,7 +760,12 @@ impl InferredPipeline {
     }
 
     /// Phase 3: コード生成
-    pub fn generate<W: Write>(self, mut writer: W) -> Result<GeneratedPipeline, PipelineError> {
+    pub fn generate<W: Write>(self, writer: W) -> Result<GeneratedPipeline, PipelineError> {
+        // 生成は行単位の小さな書き込みを数万回行う。呼び出し側が `File` のような
+        // バッファ無しの writer を渡しても write システムコールが行数分に
+        // ならないよう、ここで包む。
+        let mut writer = BufWriter::new(writer);
+
         let rust_codegen_config = self.codegen_config.to_rust_codegen_config();
 
         let bindings_info = self.result.rust_decl_dict.as_ref()
@@ -787,6 +797,10 @@ impl InferredPipeline {
         // TODO: strict_rustfmt の処理
         // 現状は CodegenDriver が rustfmt を呼び出さないため、
         // ここで別途 rustfmt を実行する必要がある
+
+        // バッファに残っている出力を書き切る。書き込みエラーはここで返る
+        // （BufWriter の drop 任せにするとエラーが捨てられる）。
+        writer.flush()?;
 
         // require-codegen リストの検証。出力を書き切った後に行う
         // （違反時も生成物を診断に使えるようにするため）
@@ -881,6 +895,26 @@ mod tests {
         assert_eq!(pp_config.include_paths.len(), 1);
         assert_eq!(pp_config.predefined.len(), 1);
         assert!(pp_config.debug_pp);
+    }
+
+    /// predefined マクロは名前順に並ぶ (`defines` の HashMap 反復順に依らない)。
+    #[test]
+    fn test_to_pp_config_orders_predefined_by_name() {
+        let names = ["zeta", "alpha", "mid", "beta", "omega", "gamma", "delta", "kappa"];
+        let mut sorted = names;
+        sorted.sort_unstable();
+
+        for _ in 0..32 {
+            let mut config = PreprocessConfig::new("test.h");
+            for name in names {
+                config.defines.insert(name.to_string(), None);
+            }
+            let got: Vec<String> = config.to_pp_config().predefined
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(got, sorted);
+        }
     }
 
     #[test]

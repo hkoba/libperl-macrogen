@@ -27,8 +27,20 @@ exclude = [
     "perf.data*",
 ]
 
+[features]
+default = ["cli"]
+# The `libperl-macrogen` command-line tool (src/main.rs). Library-only users
+# (e.g. a build script calling the `Pipeline` API) can set
+# `default-features = false` to skip compiling clap and its dependencies.
+cli = ["dep:clap"]
+
+[[bin]]
+name = "libperl-macrogen"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 proc-macro2 = "1.0"
 prettyplease = "0.2"
 quote = "1.0.42"
@@ -39,9 +51,6 @@ syn = { version = "2.0.111", features = ["full", "parsing"] }
 # Runtime dependencies for apidoc extraction
 flate2 = "1.0"
 tar = "0.4"
-
-[build-dependencies]
-ureq = "2.9"
 
 [dev-dependencies]
 tempfile = "3"

@@ -103,16 +103,23 @@ impl RustDeclDict {
     /// `from_apidoc_string("pmop__bindgen_ty_2", interner)` のように
     /// `interner.lookup()` を経由する経路は immutable な interner しか見ないので、
     /// パース直後に明示的に intern しておく必要がある。
+    ///
+    /// 種別ごとに名前順で intern する。HashMap / HashSet の反復順のままだと
+    /// InternedStr の大小 (intern 順) が実行ごとに変わる。
     pub fn intern_names(&self, interner: &mut crate::intern::StringInterner) {
-        for name in self.structs.keys() {
-            interner.intern(name);
+        fn intern_sorted<'a>(
+            interner: &mut crate::intern::StringInterner,
+            names: impl Iterator<Item = &'a String>,
+        ) {
+            let mut names: Vec<&String> = names.collect();
+            names.sort_unstable();
+            for name in names {
+                interner.intern(name);
+            }
         }
-        for name in self.types.keys() {
-            interner.intern(name);
-        }
-        for name in &self.enums {
-            interner.intern(name);
-        }
+        intern_sorted(interner, self.structs.keys());
+        intern_sorted(interner, self.types.keys());
+        intern_sorted(interner, self.enums.iter());
     }
 
     /// 文字列からパース
@@ -428,6 +435,27 @@ pub struct RustDeclStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `intern_names` は名前順に intern する (InternedStr の大小が HashMap /
+    /// HashSet の反復順に依らない)。
+    #[test]
+    fn test_intern_names_is_name_ordered() {
+        let names = ["zeta", "alpha", "mid", "beta", "omega", "gamma", "delta", "kappa"];
+        let mut sorted = names;
+        sorted.sort_unstable();
+
+        for _ in 0..32 {
+            let mut dict = RustDeclDict::default();
+            for name in names {
+                dict.enums.insert(name.to_string());
+            }
+            let mut interner = crate::intern::StringInterner::new();
+            dict.intern_names(&mut interner);
+
+            let ids: Vec<_> = sorted.iter().map(|name| interner.lookup(name).unwrap()).collect();
+            assert!(ids.windows(2).all(|w| w[0] < w[1]), "intern order must follow name order");
+        }
+    }
 
     #[test]
     fn test_parse_const() {

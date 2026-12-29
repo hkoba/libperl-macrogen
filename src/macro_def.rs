@@ -171,6 +171,9 @@ impl MacroTable {
     }
 
     /// ターゲットマクロのみをイテレート
+    ///
+    /// 反復順は不定 (HashMap)。順序が結果に影響する処理では、呼び出し側で
+    /// 名前順に並べること。
     pub fn iter_target_macros(&self) -> impl Iterator<Item = &MacroDef> {
         self.macros.values().filter(|def| def.is_target)
     }

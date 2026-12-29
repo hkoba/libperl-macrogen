@@ -277,6 +277,23 @@ if let MacroKind::Function { params, is_variadic } = &def.kind {
 | オブジェクトマクロ | 展開 |
 | オブジェクトマクロ（skip_expand） | 保存（定数として） |
 
+**実引数の事前展開 (prescan) の順序**:
+
+関数マクロの実引数は、置換の前に **仮引数の宣言順** で展開する
+(`prescan_args`。推論用の `expand_macro_body_for_inference` も同じ順)。
+実引数の展開は互いに独立ではない (展開禁止集合 `NoExpandRegistry` への記録、
+`##` で作る識別子の intern、最初のエラーを共有する) ので、順序を固定しないと
+展開結果が実行ごとに変わる。
+
+TinyCC (`macro_arg_subst`, tccpp.c) は、置換リストを先頭から走査して、各引数を
+「`#` / `##` の被演算子でない最初の使用時」に 1 度だけ展開する。使われない
+引数は展開しない。macrogen は全引数を先に展開する点が違う。
+
+**既知の問題**: 展開禁止集合がマクロ定義側のトークン ID に溜まるため、
+相互再帰するマクロの展開結果が gcc と一致しない場合がある
+([doc/plan/macrogen-performance-plan.md](plan/macrogen-performance-plan.md) §3.7)。
+順序の固定は結果を決定的にするだけで、この問題は直さない。
+
 ---
 
 ### 制御点 C': MacroCall AST ノード

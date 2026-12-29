@@ -1372,7 +1372,18 @@ impl MacroInferContext {
         let mut pasting_initial = HashSet::new();
 
         // マクロ定義のリストを事前に収集（借用の問題を回避）
-        let target_macros: Vec<MacroDef> = pp.macros().iter_target_macros().cloned().collect();
+        //
+        // 名前順に並べてから回す。`iter_target_macros()` は HashMap の反復で
+        // 順序が実行ごとに変わり、そのままだと ExprId / TokenId と `##` で
+        // 作られる識別子の intern 順が揺れる。また展開は `pp` の展開禁止集合
+        // (NoExpandRegistry) を共有するので、相互再帰するマクロでは「どのマクロを
+        // 先に展開したか」が後のマクロの展開結果に影響し得る
+        // (doc/plan/macrogen-performance-plan.md §3.7)。
+        let mut target_macros: Vec<MacroDef> = pp.macros().iter_target_macros().cloned().collect();
+        {
+            let interner = pp.interner();
+            target_macros.sort_by(|a, b| interner.get(a.name).cmp(interner.get(b.name)));
+        }
 
         for def in &target_macros {
             let (mut info, has_pasting, has_thx) = self.build_macro_info(
@@ -1467,6 +1478,7 @@ impl MacroInferContext {
                 }
             }
             if !pair_names.is_empty() {
+                pair_names.sort_unstable(); // self.macros は HashMap。ログも決定的に
                 eprintln!(
                     "[apidoc-suppress] pair-return macro(s) excluded from codegen: {}",
                     pair_names.join(", "),
@@ -2321,7 +2333,7 @@ impl MacroInferContext {
         self.propagate_macro_return_types(interner);
 
         // 依存順にソート（リーフマクロ先頭）
-        let sorted = self.topological_sort_for_resolve();
+        let sorted = self.topological_sort_for_resolve(interner);
 
         // 外部関数の const パラメータ情報を収集
         let mut callee_const_params: HashMap<InternedStr, HashSet<usize>> = HashMap::new();
@@ -2390,8 +2402,8 @@ impl MacroInferContext {
     /// 本ステップでは topological 順に各マクロの戻り値型を `macro_returns`
     /// に蓄積し、Call/Conditional をその情報で再評価して
     /// `type_env.return_constraints` に高優先度で追加する。
-    fn propagate_macro_return_types(&mut self, _interner: &StringInterner) {
-        let sorted = self.topological_sort_for_resolve();
+    fn propagate_macro_return_types(&mut self, interner: &StringInterner) {
+        let sorted = self.topological_sort_for_resolve(interner);
         let mut macro_returns: HashMap<InternedStr, TypeRepr> = HashMap::new();
 
         for name in &sorted {
@@ -2470,8 +2482,17 @@ impl MacroInferContext {
     }
 
     /// 解析用のトポロジカルソート（リーフ先頭）
-    fn topological_sort_for_resolve(&self) -> Vec<InternedStr> {
+    ///
+    /// 同時に ready になるマクロと、循環で残ったマクロは、名前の文字列順に
+    /// 並べる。`HashMap` / `HashSet` の反復順のままだと順序が実行ごとに変わる。
+    /// この順序は `macro_returns` / `callee_const_params` / `bool_return_set` を
+    /// 「callee を先に書き、caller が後で読む」ために使うので、`uses` に辺が
+    /// 無い呼び出し関係 (object-like マクロ経由の別名、展開失敗で `uses` が
+    /// 空になったマクロ) や循環があると、戻り値型・const・bool の推論結果まで
+    /// 揺れ得る。Phase 3 の `topological_sort_macros` と同じ決め方。
+    fn topological_sort_for_resolve(&self, interner: &StringInterner) -> Vec<InternedStr> {
         use std::collections::VecDeque;
+        let by_name = |a: &InternedStr, b: &InternedStr| interner.get(*a).cmp(interner.get(*b));
         let target_macros: HashSet<InternedStr> = self.macros.iter()
             .filter(|(_, info)| info.is_target && info.has_body && info.is_function)
             .map(|(n, _)| *n)
@@ -2489,30 +2510,37 @@ impl MacroInferContext {
             }
         }
 
-        let mut queue: VecDeque<InternedStr> = in_degree.iter()
+        let mut zeros: Vec<InternedStr> = in_degree.iter()
             .filter(|(_, deg)| **deg == 0)
             .map(|(&name, _)| name)
             .collect();
+        zeros.sort_by(by_name);
+        let mut queue: VecDeque<InternedStr> = zeros.into();
         let mut result = Vec::new();
         while let Some(name) = queue.pop_front() {
             result.push(name);
             if let Some(info) = self.macros.get(&name) {
+                let mut newly_ready: Vec<InternedStr> = Vec::new();
                 for user in &info.used_by {
                     if let Some(deg) = in_degree.get_mut(user) {
                         *deg = deg.saturating_sub(1);
                         if *deg == 0 {
-                            queue.push_back(*user);
+                            newly_ready.push(*user);
                         }
                     }
                 }
+                newly_ready.sort_by(by_name);
+                queue.extend(newly_ready);
             }
         }
         // 残り（循環）を追加
-        for &name in &target_macros {
-            if !result.contains(&name) {
-                result.push(name);
-            }
-        }
+        let emitted: HashSet<InternedStr> = result.iter().copied().collect();
+        let mut remaining: Vec<InternedStr> = target_macros.iter()
+            .copied()
+            .filter(|name| !emitted.contains(name))
+            .collect();
+        remaining.sort_by(by_name);
+        result.extend(remaining);
         result
     }
 
@@ -2548,7 +2576,10 @@ impl MacroInferContext {
         callee_const: &mut HashMap<InternedStr, HashSet<usize>>,
     ) {
         if let Some(dict) = rust_decl_dict {
-            for (name, func) in &dict.fns {
+            // 名前順に回す (未 intern の関数名の ID を HashMap の反復順から切り離す)
+            let mut fns: Vec<_> = dict.fns.iter().collect();
+            fns.sort_unstable_by_key(|(name, _)| *name);
+            for (name, func) in fns {
                 let name_id = interner.intern(name);
                 let mut positions = HashSet::new();
                 for (i, param) in func.params.iter().enumerate() {
@@ -2609,7 +2640,10 @@ impl MacroInferContext {
         bool_returns: &mut HashSet<InternedStr>,
     ) {
         if let Some(dict) = rust_decl_dict {
-            for (name, func) in &dict.fns {
+            // 名前順に回す (seed_callee_const と同じ理由)
+            let mut fns: Vec<_> = dict.fns.iter().collect();
+            fns.sort_unstable_by_key(|(name, _)| *name);
+            for (name, func) in fns {
                 if func.ret_ty.as_deref() == Some("bool") {
                     let name_id = interner.intern(name);
                     bool_returns.insert(name_id);
@@ -3171,6 +3205,59 @@ impl std::fmt::Display for MacroInferStats {
 mod tests {
     use super::*;
     use crate::intern::StringInterner;
+
+    /// `topological_sort_for_resolve` は依存順 (リーフ先頭) で、同時に ready に
+    /// なるマクロと循環の残りを名前順に並べる。HashMap / HashSet の反復順に
+    /// 依らないことを、コンテキストを作り直しながら確かめる。
+    #[test]
+    fn test_topological_sort_for_resolve_is_name_ordered() {
+        let mut interner = StringInterner::new();
+        // intern 順と名前順をわざとずらす
+        let zeta = interner.intern("zeta");
+        let u_two = interner.intern("u_two");
+        let loop_b = interner.intern("loop_b");
+        let mid = interner.intern("mid");
+        let u_late = interner.intern("u_late");
+        let alpha = interner.intern("alpha");
+        let loop_a = interner.intern("loop_a");
+        let u_one = interner.intern("u_one");
+
+        // (マクロ, それが使うマクロ)
+        let graph: [(InternedStr, &[InternedStr]); 8] = [
+            (zeta, &[]),
+            (mid, &[]),
+            (alpha, &[]),
+            (u_one, &[alpha]),
+            (u_two, &[alpha]),
+            (u_late, &[alpha, zeta]),
+            (loop_a, &[loop_b]),
+            (loop_b, &[loop_a]),
+        ];
+
+        for _ in 0..32 {
+            let mut ctx = MacroInferContext::new();
+            for (name, uses) in &graph {
+                let mut info = MacroInferInfo::new(*name);
+                info.is_target = true;
+                info.has_body = true;
+                info.is_function = true;
+                for used in uses.iter() {
+                    info.add_use(*used);
+                }
+                ctx.register(info);
+            }
+            ctx.build_use_relations();
+
+            let sorted = ctx.topological_sort_for_resolve(&interner);
+            let names: Vec<&str> = sorted.iter().map(|n| interner.get(*n)).collect();
+            assert_eq!(
+                names,
+                // リーフ (名前順) → alpha で ready になる 2 つ (名前順) →
+                // zeta を待っていた u_late → 循環の残り (名前順)
+                ["alpha", "mid", "zeta", "u_one", "u_two", "u_late", "loop_a", "loop_b"],
+            );
+        }
+    }
 
     #[test]
     fn test_macro_infer_info_new() {
