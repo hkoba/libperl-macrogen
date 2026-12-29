@@ -190,5 +190,6 @@ CodegenDriver
 └─ stats: CodegenStats               syn_codegen
                                      ├─ parenthesize()
                                      ├─ normalize_parens()
+                                     ├─ ParenNormalizer (結果のメモ化)
                                      └─ strip_all_parens()
 ```

@@ -135,6 +135,7 @@ pub struct CodegenDriver<'a, W: Write> {
     used_libc_fns: HashSet<String>,         // 使用された libc 関数名
     successfully_generated_inlines: HashSet<InternedStr>, // 正常生成 inline 関数
     generatable_macros: HashSet<InternedStr>, // 生成可能マクロ（inline→macro カスケード検出用）
+    paren_normalizer: ParenNormalizer,      // 括弧正規化の結果を覚える表（全関数の生成で共有）
 }
 ```
 
@@ -705,6 +706,7 @@ expr_to_rust_ctx() → String (文字列ベースの式生成、既存)
          ▼
 normalize_parens(s: &str) → String
          │
+         ├─ 単なる識別子なら、そのまま返す (is_plain_identifier)
          ├─ syn::parse_str()        文字列 → syn::Expr
          ├─ strip_all_parens()      全 Paren ノードを除去
          ├─ parenthesize()          優先順位に基づく括弧再挿入
@@ -747,6 +749,32 @@ syn::Expr 木のすべての `Expr::Paren` ラッパーノードを再帰的に�
 
 結果が多行（if-else 等）やパース失敗の場合は、
 `strip_outer_parens` 相当のフォールバックを使用。
+
+入力が単なる識別子（`sv` など。ASCII の `[A-Za-z_][A-Za-z0-9_]*`）のときは、
+上の 1.〜4. を通さずにそのまま返す。この形の入力は通しても変わらない
+（予約語を含めて `test_normalize_parens_identifier_shortcut_matches_syn_path`
+で確かめている）。
+
+#### ParenNormalizer（結果のメモ化）
+
+`normalize_parens` は入力文字列だけで結果が決まる。一方で 1 回の呼び出しは
+「`syn::parse_str` → 括弧の付け直し → `quote!` で関数に包む →
+`syn::parse2::<File>` → prettyplease → 本体の切り出し」と重く、しかも同じ
+文字列が何度も渡される（5.42-threaded の 1 回の生成で、呼び出し 15,372 回の
+うち 77% が既出の入力、53% が単なる識別子）。
+
+`ParenNormalizer`（crate 内部）は結果を `HashMap<String, String>` に覚えて
+使い回す。`CodegenDriver` が 1 つ持ち、`RustCodegen::with_paren_normalizer()`
+で各 `RustCodegen` に貸す。
+
+- `RustCodegen` の中では自由関数を直接呼ばず、`self.normalize_parens()` を通す
+  （素通りすると、同じ文字列を何度もパースし直すことになる）。
+- 表を渡されていない `RustCodegen`（Driver を介さずに作った場合）は毎回
+  正規化する。結果は同じ。
+- 表は `Mutex` で包んでいる。`RustCodegen` を `Send + Sync` のままにするためで、
+  生成は単一スレッドなのでロックは競合しない。
+- `static_array_emitter.rs` の 2 か所は自由関数を直接呼ぶ（静的配列の要素だけで
+  呼び出しが少ないので、表は通していない）。
 
 #### 適用箇所
 
