@@ -2,10 +2,11 @@
 
 - 作成: 2026-12-29
 - 対象: libperl-macrogen 0.1.16 (`7e9a1f6`)
-- 状態: **Step 0 を実装・検証済み**（2026-12-29、ブランチ `perf-step0-determinism`。
-  結果は §4 Step 0 の「実施結果」）。判断 1 は (a) に決定。判断 2〜4 は
-  未決で、Step 1 と Step 4 はその承認を得てから着手する
-  （Signature Approval Rule）。
+- 状態: **Step 0〜4 を実装・検証済み**（2026-12-29、ブランチ
+  `perf-macrogen-speedup`。各ステップの結果は §4 の「実施結果」、全体は §8）。
+  判断 1〜4 は決定済み（§7）。残っているのは、判断 5（Step 5 / 6 の要否）と、
+  libperl-rs 側で `libperl-macrogen` の依存に `default-features = false` を
+  付ける 1 行。
 
 ## 1. 結論
 
@@ -34,6 +35,12 @@ macrogen が原因の部分は 3 つある。
 
 試作による確認はすべてホストの perl 5.42.3 (threaded) で行った。他の版と
 non-threaded は未確認で、各ステップのゲート（§5）で確かめる。
+
+**実施結果（2026-12-29、Step 0〜4）**: 統合テスト相当のクリーンビルドは、
+同じセッションで交互に測って **56.4〜61.9 秒 → 37.8〜41.3 秒**。macrogen
+単体のデバッグ実行は **17.7〜18.1 秒 → 5.7〜5.8 秒**、命令数は 1071 億 →
+284 億。生成物は全 26 leg（5.20〜5.44 × threaded / non-threaded）で Step 0 の
+基準とバイト一致した。内訳は §8。
 
 ## 2. 目的と制約
 
@@ -165,6 +172,8 @@ ICU 系など 45 クレートを引き込み、macrogen 本体のコンパイル
 この関数は関数 1 個ごとに呼ばれるため、全体で 30〜40 億命令の差になる。
 ①以降は表の構築が 1 回になるので、この揺れは残らない見込み。数 % の差を
 比べるときは、合計ではなく関数ごとの inclusive 値を使う。
+（→ 実施後の確認: Step 3 後の同じバイナリを 2 回測ると 28,423,939,283 と
+28,423,598,921 命令で、差は 0.001%。合計の値で比べられるようになった。）
 
 リリースビルドでは、交互に 3 回ずつ実行して 5.0〜5.6 秒 → 1.6〜2.4 秒。
 
@@ -508,6 +517,34 @@ Step 0 では (a) を入れる。(b) は全 leg の差分を見てから、別�
 - 更新する文書: `doc/architecture-rust-codegen.md`（`RustCodegen` の
   構築と `BindingsInfo` の節）、`doc/architecture-overview.md`。
 
+#### 実施結果（2026-12-29、`acf6093`）
+
+シグネチャ案どおりに実装し、逆引き表は (A) Phase 2 に置いた
+（`run_inference_with_preprocessor` の最後で `FieldTypeMap::build` を呼び、
+`InferResult::field_types` に持たせる）。`RustCodegen` の中では、bool を返す
+マクロの集合を `Option<&HashSet<_>>` で持つ（`with_bool_return` を呼ぶまでは
+空集合の扱い）。
+
+| 指標 | Step 0 後 | Step 1 後 |
+|---|---|---|
+| 命令数（デバッグ、callgrind） | 1070.9 億 | **384.4 億**（試作は 386 億） |
+| 　推論まで (Phase 1+2) | 198.1 億 | 198.7 億 |
+| 　コード生成 (Phase 3) | 870.6 億 | 183.4 億 |
+| 　　うち逆引き表の構築とマージ | 642.0 億（関数 1 個ごと） | 0.17 億（`FieldTypeMap::build`、1 回） |
+| デバッグ実行 | 17.5 秒 | 8.5 秒 |
+| 全 26 leg のスモークの所要 | 14〜28 分 | 9 分 |
+
+検証:
+
+- `cargo test` 全件成功。`field_type_map` に単体テスト 4 本を追加した
+  （struct 名順の並べ替えを外すと失敗することを確認済み）。
+- ホストで 10 回生成して出力は 1 種類。Step 0 の基準とバイト一致。
+- 全 26 leg でスモーク OK、`deterministic` PASS、生成物は基準とバイト一致。
+- 下流ビルドは代表 6 leg とも成功。`macro_bindings.rs` は Step 0 の下流ビルドの
+  ものとバイト一致した（build.rs 経由 = `BufWriter` を通る経路でも同じ）。
+- 統合テスト相当（隔離した複製でのクリーンビルド、`-D warnings`）は成功。
+  `macro_bindings.rs` は Step 0 のものとバイト一致。
+
 ### Step 2: `normalize_parens` のメモ化
 
 - 内容: `normalize_parens` は入力文字列だけで結果が決まる。結果を
@@ -516,6 +553,30 @@ Step 0 では (a) を入れる。(b) は全 leg の差分を見てから、別�
   識別子の入力 8,090 回すべてで結果が入力と同じであることを確認済み。
 - 効果: Step 1 後から命令数 −18%、デバッグ実行 7.9 → 6.3 秒。
 - リスク: 低。同じ入力に同じ結果を返すだけなので、生成物は変わらない。
+
+#### 実施結果（2026-12-29、`1004c5b`）
+
+- `ParenNormalizer`（`src/syn_codegen.rs`、crate 内部）が入力 → 結果の表を
+  持つ。`CodegenDriver` が 1 つ持ち、`RustCodegen::with_paren_normalizer()` で
+  貸す。公開 API は変えていない。
+- 表は `Mutex<HashMap<String, String>>`。`RefCell` にすると `RustCodegen` が
+  `Sync` でなくなる（公開型の自動トレイトが変わる）ので避けた。生成は
+  単一スレッドなので、ロックは競合しない。
+- 識別子の近道は、ASCII の `[A-Za-z_][A-Za-z0-9_]*` に一致する入力をそのまま
+  返す。予約語を含め、syn を通した結果と同じであることをテストで確かめている。
+- `static_array_emitter.rs` の 2 か所は、表を通さず自由関数を呼ぶ（2.0 億命令。
+  静的配列の要素だけなので対象にしていない）。
+
+| 指標 | Step 1 後 | Step 2 後 |
+|---|---|---|
+| 命令数（デバッグ、callgrind） | 384.4 億 | **312.9 億**（−18.6%。試作は 317 億） |
+| 　コード生成 (Phase 3) | 183.4 億 | 112.6 億 |
+| 　　うち括弧正規化 | 117.5 億 | 46.8 億 |
+
+検証: `cargo test` 全件成功（テスト 2 本を追加）。ホストで 10 回生成して出力は
+1 種類、基準とバイト一致。全 26 leg でスモーク OK・`deterministic` PASS・
+基準とバイト一致。下流ビルドは代表 6 leg とも成功し、`macro_bindings.rs` は
+基準とバイト一致。統合テスト相当は成功（`-D warnings`、警告 0 行）。
 
 ### Step 3: マクロ生成の一本化
 
@@ -542,6 +603,64 @@ Step 0 では (a) を入れる。(b) は全 leg の差分を見てから、別�
   `doc/architecture-inline-function-processing.md`、
   `doc/architecture-overview.md` の precompute の説明。
 
+#### 実施結果（2026-12-29、`2002943`・`304c0ed`）
+
+**前提の確認**。切り替える前に、Step 2 のコードに計測を差し込んで全 26 leg で
+実行した（試行設定と出力用の設定の両方で生成して突き合わせる）。
+
+| 数えたもの | 26 leg の合計 |
+|---|---|
+| precompute での生成の試行 | 47,039（leg あたり 1,604〜2,030） |
+| 試行設定と出力用の設定で成否が食い違うマクロ | **0** |
+| precompute を経ずに `generate_macros()` の生成に来るマクロ | **0** |
+| precompute 時点の生成結果と、`generate_macros()` での再生成結果の違い | **0** |
+| （参考）試行設定と出力用の設定で、コードの文字列が違うマクロ | 17,960（38%） |
+
+コードは 4 割近くで違うのに、成否は 1 件も食い違わなかった。試行設定に
+無かった情報（`FieldsDict`・const 位置・bool 戻り値）は、型の細部や
+`*const` / `*mut`、`bool` の付け方を変えるが、「不完全マーカーが残るか」
+「未解決の名前があるか」は変えていない。
+
+**実装**:
+
+- `2002943`: precompute は出力に使うのと同じ設定で生成し、コードを
+  `precomputed_macro_code` に覚える。`generate_macros()` はそれを取り出して
+  出力する（無ければその場で生成する）。生成の設定は `macro_codegen()` /
+  `generate_macro_code()` の 1 か所にまとめた。
+- `304c0ed`: `FieldTypeMap` の「bindings のみ」の層を消し、表を 1 つにした。
+  `with_fields_dict()` を呼ばない `RustCodegen` も `FieldsDict` 由来の名前を
+  引けるようになる（公開 API の挙動の変更。crate の中にそういう呼び出しは無い）。
+- `--dump-ast-for` / `--dump-types-for` は precompute の生成時に働く。出力の
+  内容は同じで、型ダンプが stderr に出る時点が inline 関数の生成より前になる
+  （5 個の名前 × 2 オプションで、切り替え前後の stdout / stderr の一致を確認）。
+
+| 指標 | Step 2 後 | Step 3 後 |
+|---|---|---|
+| 命令数（デバッグ、callgrind） | 312.9 億 | **284.2 億**（−9.2%。試作は 287 億） |
+| 　推論まで (Phase 1+2) | 198.0 億 | 198.6 億 |
+| 　コード生成 (Phase 3) | 112.6 億 | 83.4 億 |
+| 　　precompute（マクロの生成） | 60.1 億 | 60.0 億 |
+| 　　`generate_macros()` | 31.7 億 | 2.6 億 |
+| 　　`generate_inline_fns()` | 18.3 億 | 18.3 億 |
+
+検証: `cargo test` 全件成功。ホストで 10 回生成して出力は 1 種類、基準と
+バイト一致（2 コミットとも）。全 26 leg でスモーク OK・`deterministic` PASS・
+基準とバイト一致。下流ビルドは代表 6 leg とも成功し、`macro_bindings.rs` は
+基準とバイト一致。統合テスト相当は成功（`-D warnings`、警告 0 行）。
+
+**計測で分かったこと**（既存の不整合。生成物は変えていない。§9-3）:
+precompute が「生成できる」と数えるのに、`generate_macros()` が出力しない
+マクロが 3 つある。
+
+| マクロ | leg | `generate_macros()` での扱い |
+|---|---|---|
+| `PERLIO_FUNCS_CAST` | 5.36 以降の 10 leg | `[CODEGEN_ERROR]` |
+| `SSNEWa` | 5.36 以降の threaded 5 leg | `[CODEGEN_ERROR]` |
+| `STR_WITH_LEN` | 5.32 以降の 14 leg | `[CODEGEN_SUPPRESSED]`（戻り値が pair） |
+
+これらを呼ぶ inline 関数があれば、降格されずに出力されてコンパイルエラーに
+なる。今のところ、全 leg の生成物にそういう呼び出しは無い。
+
 ### Step 4: 依存クレートの整理（Step 1〜3 と独立。先に進めてもよい）
 
 - `ureq`: build-dependency から外す。`LIBPERL_APIDOC_URL` の扱いは §7 判断 3。
@@ -560,6 +679,58 @@ Step 0 では (a) を入れる。(b) は全 leg の差分を見てから、別�
   挙動変更になるので README の記述を直す。
 - 更新する文書: `README.md`、`doc/reference-cli-usage.md`、
   `doc/operations-apidoc-release.md`。
+
+#### 実施結果（2026-12-29、`34f8558`）
+
+- `ureq`: build.rs の `download_file` を `curl` コマンドの呼び出しにした
+  （`--fail --silent --show-error --location --connect-timeout 30
+  --output <dest> --url <url>`。シェルは介さない）。`Cargo.lock` は
+  108 → 53 パッケージ（追加・バージョン変更なし）。
+- `clap`: optional にして `cli` feature（`default = ["cli"]`）に入れ、
+  `[[bin]]` に `required-features = ["cli"]` を付けた。`cargo run` /
+  `cargo install` / 既存のスクリプトと CI（`cargo build --locked`）は
+  そのまま動く。
+- `LIBPERL_APIDOC_URL` の挙動: `curl` が PATH に必要（無ければ、その旨の
+  メッセージでビルドを止める）。4xx / 5xx・接続失敗はビルドを止め、
+  リダイレクトは追う（従来と同じ）。空の応答もビルドを止める（従来は空の
+  ファイルをそのまま置いていた）。curl が対応する URL スキームがそのまま
+  使える（従来は http / https のみ）。
+- ダウンロード経路は、ローカルの HTTP サーバに対して、成功（`OUT_DIR` の
+  tar.gz が配信元とバイト一致）・302・404・空の応答・接続拒否・curl 不在・
+  `-` で始まる値（オプションと解釈されないこと）を実行して確かめた。
+
+統合テスト相当の所要（静かな状態で、同じセッションに 3 構成を交互に 2 回ずつ。
+`cargo build --timings` のレポートから。秒）:
+
+| 構成 | 全体 | クレート数 | ユニット所要の合計 | macrogen 本体のコンパイル開始 | build script 実行の開始 | build script の実行 |
+|---|---|---|---|---|---|---|
+| 0.1.16 | 56.4 / 61.9 | 114 | 190 / 233 | 22.9 / 28.7 | 30.9 / 36.8 | 21.8 / 21.5 |
+| Step 4 後（libperl-sys は無改造） | 37.8 / 41.3 | 69 | 129 / 152 | 14.5 / 17.5 | 23.3 / 26.8 | 10.9 / 10.9 |
+| Step 4 後 + libperl-sys 側で `default-features = false` | 38.1 / 38.9 | 56 | 130 / 135 | 14.2 / 14.5 | 23.6 / 24.4 | 10.9 / 10.9 |
+
+- `ureq` を外した効果は見込みどおりで、macrogen 本体のコンパイル開始が
+  8〜11 秒早まった。`ureq` は macrogen の build script の依存なので、
+  クリティカルパスの上にあった。
+- **`clap` を外す効果は、この環境では小さかった**。全体の所要の差はぶれの
+  範囲で、macrogen 本体のコンパイル開始が 0.3〜3 秒早まる程度。減るのは
+  13 クレートと、コンパイル時間の合計で約 11 秒（`clap_builder` 6.0 秒、
+  `clap_derive` 3.1 秒ほか）だが、8 スレッドのこの機械では、その大半が
+  クリティカルパスの外で並列にコンパイルされる。§3.4 の見積もり（5 秒の
+  前倒し）は 1 回ずつの計測に基づいていて、過大だった。コア数の少ない
+  環境では、コンパイル時間の分が効く見込み。
+- Step 4 後に macrogen 本体のコンパイル開始（約 14 秒地点）を決めているのは、
+  §3.4 のとおり `syn` 3 → `serde_derive` → `serde` の連鎖。`clap` を外すと
+  `syn` 3 から `full` 機能が外れて、そのコンパイルは 7.7〜9.5 秒 → 5.3〜6.0 秒に
+  縮む。ただし続く `serde_derive` が、並走する `syn` 2（10〜12 秒かかる）などと
+  CPU を取り合うので、`serde` の完了は 14.5 / 17.5 秒 → 13.9〜14.6 秒にしか
+  ならなかった。
+
+検証: `cargo test` は既定 feature と `--no-default-features` の両方で成功。
+`cargo build --locked` が通る。ホストで 10 回生成して出力は 1 種類、基準と
+バイト一致。全 26 leg でスモーク OK・`deterministic` PASS・基準とバイト一致。
+下流ビルドは代表 6 leg とも成功し、`macro_bindings.rs` は基準とバイト一致。
+統合テスト相当は 3 構成とも成功（`-D warnings`、警告 0 行）で、
+`macro_bindings.rs` は 7 回とも同じ。
 
 ### Step 5: Phase 1 (プリプロセッサ) の高速化（要否は Step 4 後に判断）
 
@@ -662,14 +833,26 @@ Step 3 までで実行時間の 4 割がプリプロセスになる。着手時�
 2. **Step 1 のシグネチャと配置**: §4 Step 1 の案でよいか。逆引き表を
    (A) Phase 2 (`InferResult`) に置く（推奨）か、(B) `CodegenDriver::generate()`
    に置くか。
+   **→ 決定 (2026-12-29): シグネチャは案のとおり、配置は (A)**。
 3. **`LIBPERL_APIDOC_URL` の扱い**: (a) `curl` コマンドの呼び出しに
    置き換える（推奨）、(b) `apidoc-download` feature の optional 依存にする、
    (c) 機能ごと廃止する。
+   **→ 決定 (2026-12-29): (a)**。
 4. **`clap` の feature 化**: `default = ["cli"]` とし、libperl-sys 側を
    `default-features = false` にする方針でよいか。
+   **→ 決定 (2026-12-29): この方針で進める**。macrogen 側は実施済み。
+   libperl-sys 側の 1 行は libperl-rs リポジトリの変更で、未反映。
 5. **Step 5 / Step 6 の要否**: Step 4 完了時の計測を見て決める。
+   **→ 未決**。判断材料（§8 の実測）: Step 4 後の統合テスト相当は約 38 秒で、
+   そのうち macrogen の実行は 5.2 秒（14%）。Step 5 の見込みは約 −1 秒、
+   Step 6 は −0.5 秒程度で、全体の 3〜4% にあたる。残りの大半はコンパイル時間
+   （依存 14 秒、macrogen 本体 7 秒）と bindgen の実行（4 秒）で、macrogen の
+   実行時間を削っても届かない。Step 5 はプリプロセッサの最内ループと展開禁止
+   集合に手を入れるので、効果に対してリスクが大きい。**見送りを推奨する**。
 
-## 8. 効果の見込み
+## 8. 効果
+
+### 計画時の見込み
 
 | 段階 | 統合テスト全体 | うち macrogen 実行 |
 |---|---|---|
@@ -677,11 +860,42 @@ Step 3 までで実行時間の 4 割がプリプロセスになる。着手時�
 | Step 0〜4 後（試作で実測） | 38.5 秒 | 5.4 秒 |
 | Step 5〜6 後（推定） | 37 秒前後 | 4 秒前後 |
 
-Step 4 後に残る約 38 秒の内訳は、依存のコンパイル 13 秒（syn 3 →
-`serde_derive` → `serde` が macrogen の開始を律速）、macrogen 本体の
-コンパイル 6.7 秒、build script のコンパイル 2.5 秒、bindgen の実行
-4.7 秒、macrogen の実行 5.4 秒、sigdb + thx 1.3 秒、その他 0.9 秒、
-libperl-sys のコンパイル 4.0 秒。
+### 実測（2026-12-29、Step 0〜4 の実装後）
+
+静かな状態で、同じセッションに交互に実行した値（壁時計は熱でぶれるので、
+同じ時間帯の値どうしで比べる）。
+
+| 指標 | 0.1.16 | Step 4 後 |
+|---|---|---|
+| 統合テスト相当の全体（libperl-sys は無改造） | 56.4〜61.9 秒 | **37.8〜41.3 秒** |
+| 　libperl-sys の build script の実行 | 21.5〜21.8 秒 | 10.9 秒 |
+| 　　うち macrogen（推論 + 生成） | 約 16 秒（build script の差から） | 5.2 秒 |
+| 　コンパイルするクレート数 | 114 | 69（libperl-sys 側の 1 行で 56） |
+| macrogen 単体のデバッグ実行（3 回ずつ） | 17.7〜18.1 秒 | **5.7〜5.8 秒** |
+| 命令数（デバッグ、callgrind） | 1070.9 億 | **284.2 億** |
+| 全 26 leg のスモークの所要 | 14〜28 分 | 5.5〜9 分 |
+
+命令数の推移: 1070.9 億（Step 0 後）→ 384.4 億（Step 1）→ 312.9 億（Step 2）
+→ 284.2 億（Step 3）。Step 4 は生成器に触れていない。
+
+Step 4 後の約 38 秒の内訳（libperl-sys 側の 1 行を入れた構成で、複製の
+build.rs に区間タイマーを入れた 1 回分）:
+
+| 区間 | 所要 |
+|---|---|
+| 依存クレートのコンパイル（`syn` 3 → `serde_derive` → `serde` が律速） | 13.8 秒 |
+| libperl-macrogen 本体のコンパイル | 7.2 秒 |
+| libperl-sys の build script のコンパイル | 2.2 秒 |
+| libperl-sys の build script の実行 | 11.0 秒 |
+| 　bindgen（生成 + 書き出し + パッチ） | 4.2 秒 |
+| 　macrogen 推論まで (Phase 1+2。`Pipeline` の準備 0.3 秒を含む) | 3.6 秒 |
+| 　macrogen コード生成 (Phase 3) | 1.65 秒 |
+| 　sigdb.rs + thx_bindings.rs 生成（libperl-sys 側） | 1.1 秒 |
+| libperl-sys 本体のコンパイル | 3.6 秒 |
+
+Step 4 後の命令数の内訳（284.2 億 = 100%。包含関係があるので合計は 100% に
+ならない）: プリプロセス + パース 41%、`analyze_all_macros` 13%、コード生成
+(Phase 3) 29%（うち括弧正規化 15%）。
 
 下流 (libperl-rs) 側の関連項目（本計画の範囲外）:
 - `sigdb.rs` / `thx_bindings.rs` の生成で bindings.rs と
@@ -699,7 +913,13 @@ libperl-sys のコンパイル 4.0 秒。
    にある。後で取り組む（2026-12-29 合意）。
 2. 名前だけの逆引き表で、型が割れる名前を登録しない（§4 Step 0 の (b)）。
    1. が進めば表に頼る場面が減るので、その後で要否を見直す。
-3. `precompute_macro_generability` が `codegen_errors` を見ていない（§3.7）。
+3. `precompute_macro_generability` が `codegen_errors` と `pair_return` を
+   見ていない（§3.7）。該当するのは `PERLIO_FUNCS_CAST`・`SSNEWa`・
+   `STR_WITH_LEN` の 3 つで、leg ごとの内訳は §4 Step 3 の「実施結果」。
+   Step 3 で生成が 1 回になったので、直すなら precompute の判定に
+   `generated.codegen_errors.is_empty()` と `!info.pair_return` を足す形に
+   なる。inline 関数のカスケード降格が変わり得るので、全 leg の生成物を
+   比べてから入れる。
 4. 相互再帰するマクロの展開結果が gcc と違う（§3.7）。
 5. `--apidoc-to-json` の出力は key の順序が実行ごとに変わる
    （`ApidocDict.entries` は `HashMap` で、serde が反復順のまま書く）。
@@ -747,6 +967,16 @@ build script 内の内訳は、libperl-sys の build.rs の各段階の前後に
   適用済みの複製が `mg-c0b/`
 - `proto-a.pl` / `proto-c0.pl` / `proto-b2.pl`: 複製に試作を当てるスクリプト
 - `proto-b.pl` / `proto-cstat.pl`: Step 3 / Step 2 の前提を数える計測用の差し込み
+- `step1/` 〜 `step4/`: 各ステップの編集スクリプト、callgrind の出力、
+  全 26 leg と下流 6 leg の生成物（`matrix/`、`downstream/`）、ログ
+- `step3/instrument.pl` と `step3/measure/`: Step 3 の前提確認に使った計測の
+  差し込みと、その 26 leg 分の結果（各 leg の `macrogen.stderr.log` の
+  `STEP3-CHECK` 行）
+- `integ/`: 統合テスト相当の実行に使った libperl-rs の複製と、
+  `run-integ.zsh`（1 回分）・`run-series.zsh`（交互計測）・
+  `timings-report.pl`（`cargo build --timings` のレポートから区間を抜き出す）
+- `baseline-step0-8d09bf4/`: Step 0 時点の全 26 leg と下流 6 leg の生成物
+  （以後のステップの比較対象）
 - `cg-*.out`: callgrind の生データ（現状 / 各試作）
 - `integ/build-*.log` / `integ/timings-*.html`: 統合テスト相当ビルドの
   ログと `cargo build --timings` のレポート
